@@ -1,0 +1,17 @@
+# Build output
+build/
+
+# Generated synthetic checkpoints (regenerate with ./build/nuomi gen-synth)
+synth_qwen4/
+
+# macOS
+.DS_Store
+
+# Editor/IDE
+.vscode/
+.idea/
+
+# Object/archive artifacts
+*.o
+*.a
+*.dylib
