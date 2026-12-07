@@ -1,6 +1,9 @@
 # Build output
 build/
 
+# Model weights (downloaded / moved locally, not source)
+models/
+
 # Generated synthetic checkpoints (regenerate with ./build/nuomi gen-synth)
 synth_qwen4/
 

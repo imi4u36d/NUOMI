@@ -79,6 +79,27 @@ You can also generate a self-contained synthetic multi-part `qwen4exp` + `ngram`
 
 ---
 
+## Web 解码测试台
+
+`原型/NUOMI解码测试台.html` 是一个零依赖的单文件页面，直接打开即可对本地服务做流式压测，实时显示：
+
+- **首字时间（TTFT）**：浏览器端逐 SSE 事件实测，含 HTTP 往返；
+- **预填充速度**：服务端引擎统计（`prefill_ms`）；
+- **解码速度**：服务端引擎统计（`decode_ms`），同时给出客户端逐 token 间隔、p50/p95；
+- 逐轮历史表格、解码速度趋势、CSV 导出、请求取消与 JSON/SSE 两种模式。
+
+用法：先启动服务，再用浏览器打开页面，点击「连接」后发送请求。
+
+```bash
+./build/nuomi serve -m ./models/<model>-00001-of-00002.gguf --port 8080 --draft-n 3
+open 原型/NUOMI解码测试台.html
+```
+
+页面通过服务端的 CORS 头直接访问 `http://127.0.0.1:8080`；SSE 流末尾会额外发送一个
+`event: metrics` 块（`usage` + `timings`），页面据此展示服务端口径的预填充/解码速度。
+
+---
+
 ## Apple M5 Max Measured Benchmark (`./build/bench_m5`)
 
 Measured on **Apple M5 Max (128 GB UMA, macOS 27.2, Metal 4)**:

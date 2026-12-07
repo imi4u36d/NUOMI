@@ -163,6 +163,21 @@ private:
     }
 };
 
+// Length of the longest prefix of `s` that ends on a UTF-8 code-point boundary.
+// Byte-level BPE tokens can split a multi-byte character; buffering the tail keeps
+// each SSE event valid UTF-8 (and valid JSON) on its own.
+size_t utf8_safe_len(const std::string& s) {
+    size_t n = s.size();
+    for (size_t back = 1; back <= 3 && back <= n; ++back) {
+        unsigned char c = static_cast<unsigned char>(s[n - back]);
+        if ((c & 0xC0u) == 0x80u) continue; // continuation byte, look further back
+        size_t need = (c < 0x80u) ? 1 : (c < 0xE0u) ? 2 : (c < 0xF0u) ? 3 : (c < 0xF8u) ? 4 : 1;
+        if (need == 1) return n;
+        return (back >= need) ? n : (n - back);
+    }
+    return n;
+}
+
 std::string json_escape(const std::string& s) {
     std::string out = "\"";
     for (unsigned char c : s) {
@@ -205,7 +220,10 @@ void send_http_response(int fd, int code, const std::string& status,
         << "Content-Type: " << content_type << "\r\n"
         << "Content-Length: " << body.size() << "\r\n"
         << "Connection: close\r\n"
-        << "Access-Control-Allow-Origin: *\r\n\r\n"
+        << "Access-Control-Allow-Origin: *\r\n"
+        << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        << "Access-Control-Allow-Headers: Content-Type\r\n"
+        << "Access-Control-Max-Age: 86400\r\n\r\n"
         << body;
     std::string msg = oss.str();
     send_all(fd, msg.data(), msg.size());
@@ -402,29 +420,56 @@ void OpenAIServer::handle_client(int cfd) {
                 "Access-Control-Allow-Origin: *\r\n\r\n";
             send_all(cfd, hdr.data(), hdr.size());
 
+            uint32_t n_gen = 0;
+            std::string utf8_pending;
+            auto sse_emit = [&](const std::string& piece) -> bool {
+                if (piece.empty()) return true;
+                std::string chunk;
+                if (path == "/v1/chat/completions") {
+                    chunk = "data: {\"id\":\"nuomi-1\",\"object\":\"chat.completion.chunk\",\"model\":" +
+                            json_escape(cfg_.model_name) +
+                            ",\"choices\":[{\"index\":0,\"delta\":{\"content\":" + json_escape(piece) +
+                            "},\"finish_reason\":null}]}\n\n";
+                } else {
+                    chunk = "data: {\"id\":\"nuomi-1\",\"object\":\"text_completion\",\"model\":" +
+                            json_escape(cfg_.model_name) +
+                            ",\"choices\":[{\"index\":0,\"text\":" + json_escape(piece) +
+                            ",\"finish_reason\":null}]}\n\n";
+                }
+                return send_all(cfd, chunk.data(), chunk.size());
+            };
             model_.generate_speculative(
                 prompt_ids, max_tokens, cfg_.use_mtp ? cfg_.draft_n : 0,
                 [&](const float* logits, uint32_t vocab) { return sampler.sample(logits, vocab); },
                 [&](int32_t tok) {
                     if (tokenizer_.is_eos(tok)) return false;
+                    n_gen += 1;
                     std::string piece = tokenizer_.decode_token(tok);
                     full_text += piece;
-                    std::string chunk;
-                    if (path == "/v1/chat/completions") {
-                        chunk = "data: {\"id\":\"nuomi-1\",\"object\":\"chat.completion.chunk\",\"model\":" +
-                                json_escape(cfg_.model_name) +
-                                ",\"choices\":[{\"index\":0,\"delta\":{\"content\":" + json_escape(piece) +
-                                "},\"finish_reason\":null}]}\n\n";
-                    } else {
-                        chunk = "data: {\"id\":\"nuomi-1\",\"object\":\"text_completion\",\"model\":" +
-                                json_escape(cfg_.model_name) +
-                                ",\"choices\":[{\"index\":0,\"text\":" + json_escape(piece) +
-                                ",\"finish_reason\":null}]}\n\n";
-                    }
-                    return send_all(cfd, chunk.data(), chunk.size());
+                    utf8_pending += piece;
+                    size_t cut = utf8_safe_len(utf8_pending);
+                    if (cut == 0) return true;
+                    std::string emit = utf8_pending.substr(0, cut);
+                    utf8_pending.erase(0, cut);
+                    return sse_emit(emit);
                 },
                 &stats);
+            if (!utf8_pending.empty()) sse_emit(utf8_pending);
 
+            {
+                double dec_tok_s = (stats.decode_ms > 0) ? (n_gen * 1000.0 / stats.decode_ms) : 0.0;
+                double pre_tok_s = (stats.prefill_ms > 0) ? (prompt_ids.size() * 1000.0 / stats.prefill_ms) : 0.0;
+                std::ostringstream met;
+                met << "event: metrics\ndata: {\"usage\":{\"prompt_tokens\":" << prompt_ids.size()
+                    << ",\"completion_tokens\":" << n_gen
+                    << ",\"total_tokens\":" << (prompt_ids.size() + n_gen) << "}"
+                    << ",\"timings\":{\"prefill_ms\":" << stats.prefill_ms
+                    << ",\"prefill_tok_s\":" << pre_tok_s
+                    << ",\"decode_ms\":" << stats.decode_ms
+                    << ",\"decode_tok_s\":" << dec_tok_s << "}}\n\n";
+                std::string met_s = met.str();
+                send_all(cfd, met_s.data(), met_s.size());
+            }
             std::string done = "data: [DONE]\n\n";
             send_all(cfd, done.data(), done.size());
         } else {
