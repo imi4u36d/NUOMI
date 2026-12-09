@@ -7,44 +7,83 @@ namespace nuomi {
 
 std::unique_ptr<HybridKVCache> HybridKVCache::create(MetalContext& ctx,
                                                      const Qwen4HParams& hp,
-                                                     uint32_t max_ctx) {
+                                                     uint32_t max_ctx,
+                                                     uint32_t n_slots) {
     auto cache = std::make_unique<HybridKVCache>();
     cache->ctx_ = &ctx;
     cache->max_ctx_ = max_ctx;
+    cache->n_slots_ = std::max<uint32_t>(1, n_slots);
+    cache->seq_lens_.assign(cache->n_slots_, 0);
+    cache->pos_offsets_.assign(cache->n_slots_, 0);
+    cache->token_histories_.resize(cache->n_slots_);
 
     const uint32_t n_layers = hp.n_layer_all;
+    const uint32_t S = cache->n_slots_;
     cache->qsa_.resize(n_layers);
     cache->gdn_.resize(n_layers);
 
     const uint32_t conv_dim = hp.ssm_conv_channels();
     const uint32_t n_pools  = std::max<uint32_t>(1, max_ctx / std::max<uint32_t>(1, hp.kpool));
+    cache->conv_dim_ = conv_dim;
+    cache->n_pools_ = n_pools;
+    cache->conv_state_elems_ = (hp.ssm_conv_kernel - 1) * conv_dim;
+    cache->ssm_state_elems_ = hp.ssm_d_state * hp.ssm_d_state * hp.ssm_dt_rank;
 
     for (uint32_t il = 0; il < n_layers; ++il) {
         if (hp.is_recr(il)) {
-            size_t conv_bytes = static_cast<size_t>(hp.ssm_conv_kernel - 1) * conv_dim * sizeof(float);
-            size_t ssm_bytes  = static_cast<size_t>(hp.ssm_d_state) * hp.ssm_d_state * hp.ssm_dt_rank * sizeof(float);
+            size_t conv_bytes = static_cast<size_t>(cache->conv_state_elems_) * sizeof(float) * S;
+            size_t ssm_bytes  = static_cast<size_t>(cache->ssm_state_elems_) * sizeof(float) * S;
             cache->gdn_[il].conv_state = ctx.alloc_shared(conv_bytes, true);
             cache->gdn_[il].ssm_state  = ctx.alloc_shared(ssm_bytes, true);
         } else {
             size_t kv_elems = static_cast<size_t>(max_ctx) * hp.n_head_kv * hp.head_dim;
-            cache->qsa_[il].k = ctx.alloc_shared(kv_elems * sizeof(uint16_t), true);
-            cache->qsa_[il].v = ctx.alloc_shared(kv_elems * sizeof(uint16_t), true);
+            cache->qsa_[il].k = ctx.alloc_shared(kv_elems * sizeof(uint16_t) * S, true);
+            cache->qsa_[il].v = ctx.alloc_shared(kv_elems * sizeof(uint16_t) * S, true);
             size_t idx_raw_elems  = static_cast<size_t>(max_ctx) * hp.idx_head_size;
             size_t idx_pos_elems  = static_cast<size_t>(max_ctx) * 4;
             size_t idx_pool_elems = static_cast<size_t>(n_pools) * hp.idx_head_size;
-            cache->qsa_[il].idx_k_raw  = ctx.alloc_shared(idx_raw_elems * sizeof(float), true);
-            cache->qsa_[il].idx_pos    = ctx.alloc_shared(idx_pos_elems * sizeof(int32_t), true);
-            cache->qsa_[il].idx_k_pool = ctx.alloc_shared(idx_pool_elems * sizeof(float), true);
+            cache->qsa_[il].idx_k_raw  = ctx.alloc_shared(idx_raw_elems * sizeof(float) * S, true);
+            cache->qsa_[il].idx_pos    = ctx.alloc_shared(idx_pos_elems * sizeof(int32_t) * S, true);
+            cache->qsa_[il].idx_k_pool = ctx.alloc_shared(idx_pool_elems * sizeof(float) * S, true);
         }
     }
 
     if (hp.ple_n_heads > 0) {
         size_t hist_len = static_cast<size_t>(hp.ple_conv_kernel - 1) * hp.ple_ngram_size;
         size_t ple_elems = hist_len * hp.hc_mult * hp.n_embd;
-        cache->ple_conv_ = ctx.alloc_shared(ple_elems * sizeof(float), true);
+        cache->ple_conv_elems_ = static_cast<uint32_t>(ple_elems);
+        cache->ple_conv_ = ctx.alloc_shared(ple_elems * sizeof(float) * S, true);
     }
 
     return cache;
+}
+
+size_t HybridKVCache::qsa_kv_slot_offset(uint32_t il, uint32_t slot) const {
+    const auto& q = qsa_[il];
+    return static_cast<size_t>(slot) * ((q.k ? q.k->length : 0) / n_slots_);
+}
+size_t HybridKVCache::qsa_idx_raw_slot_offset(uint32_t il, uint32_t slot) const {
+    const auto& q = qsa_[il];
+    return static_cast<size_t>(slot) * ((q.idx_k_raw ? q.idx_k_raw->length : 0) / n_slots_);
+}
+size_t HybridKVCache::qsa_idx_pos_slot_offset(uint32_t il, uint32_t slot) const {
+    const auto& q = qsa_[il];
+    return static_cast<size_t>(slot) * ((q.idx_pos ? q.idx_pos->length : 0) / n_slots_);
+}
+size_t HybridKVCache::qsa_idx_pool_slot_offset(uint32_t il, uint32_t slot) const {
+    const auto& q = qsa_[il];
+    return static_cast<size_t>(slot) * ((q.idx_k_pool ? q.idx_k_pool->length : 0) / n_slots_);
+}
+size_t HybridKVCache::gdn_conv_slot_offset(uint32_t il, uint32_t slot) const {
+    const auto& g = gdn_[il];
+    return static_cast<size_t>(slot) * ((g.conv_state ? g.conv_state->length : 0) / n_slots_);
+}
+size_t HybridKVCache::gdn_ssm_slot_offset(uint32_t il, uint32_t slot) const {
+    const auto& g = gdn_[il];
+    return static_cast<size_t>(slot) * ((g.ssm_state ? g.ssm_state->length : 0) / n_slots_);
+}
+size_t HybridKVCache::ple_conv_slot_offset(uint32_t slot) const {
+    return static_cast<size_t>(slot) * ((ple_conv_ ? ple_conv_->length : 0) / n_slots_);
 }
 
 void HybridKVCache::ensure_cpu_ref(const Qwen4HParams& hp) {
@@ -85,26 +124,44 @@ void HybridKVCache::ensure_cpu_ref(const Qwen4HParams& hp) {
 
 void HybridKVCache::reset() {
     pending_restore_blits_.clear();
-    seq_len_ = 0;
-    mtp_seq_len_ = 0;
-    pos_offset_ = 0;
-    token_history_.clear();
-    for (auto& g : gdn_) {
-        if (g.conv_state) std::memset(g.conv_state->cpu_ptr, 0, g.conv_state->length);
-        if (g.ssm_state)  std::memset(g.ssm_state->cpu_ptr, 0, g.ssm_state->length);
-    }
-    if (ple_conv_) std::memset(ple_conv_->cpu_ptr, 0, ple_conv_->length);
-    for (auto& v : cpu_.gdn_conv) std::fill(v.begin(), v.end(), 0.0f);
-    for (auto& v : cpu_.gdn_ssm)  std::fill(v.begin(), v.end(), 0.0f);
-    if (!cpu_.ple_conv.empty()) std::fill(cpu_.ple_conv.begin(), cpu_.ple_conv.end(), 0.0f);
+    for (uint32_t s = 0; s < n_slots_; ++s) reset(s);
 }
 
-void HybridKVCache::truncate(uint32_t new_seq_len) {
-    if (new_seq_len < seq_len_) {
-        seq_len_ = new_seq_len;
-        if (token_history_.size() > new_seq_len) {
-            token_history_.resize(new_seq_len);
+void HybridKVCache::reset(uint32_t slot) {
+    if (slot >= n_slots_) return;
+    seq_lens_[slot] = 0;
+    pos_offsets_[slot] = 0;
+    token_histories_[slot].clear();
+    for (auto& g : gdn_) {
+        if (g.conv_state) {
+            std::memset(static_cast<uint8_t*>(g.conv_state->cpu_ptr) + gdn_conv_slot_offset(&g - gdn_.data(), slot),
+                        0, conv_state_elems_ * sizeof(float));
         }
+        if (g.ssm_state) {
+            std::memset(static_cast<uint8_t*>(g.ssm_state->cpu_ptr) + gdn_ssm_slot_offset(&g - gdn_.data(), slot),
+                        0, ssm_state_elems_ * sizeof(float));
+        }
+    }
+    if (ple_conv_) {
+        std::memset(static_cast<uint8_t*>(ple_conv_->cpu_ptr) + ple_conv_slot_offset(slot),
+                    0, ple_conv_elems_ * sizeof(float));
+    }
+    if (slot == 0) {
+        mtp_seq_len_ = 0;
+        for (auto& v : cpu_.gdn_conv) std::fill(v.begin(), v.end(), 0.0f);
+        for (auto& v : cpu_.gdn_ssm)  std::fill(v.begin(), v.end(), 0.0f);
+        if (!cpu_.ple_conv.empty()) std::fill(cpu_.ple_conv.begin(), cpu_.ple_conv.end(), 0.0f);
+    }
+}
+
+void HybridKVCache::truncate(uint32_t new_seq_len) { truncate(0, new_seq_len); }
+
+void HybridKVCache::truncate(uint32_t slot, uint32_t new_seq_len) {
+    if (slot >= n_slots_) return;
+    if (new_seq_len < seq_lens_[slot]) {
+        seq_lens_[slot] = new_seq_len;
+        auto& hist = token_histories_[slot];
+        if (hist.size() > new_seq_len) hist.resize(new_seq_len);
     }
 }
 
@@ -113,8 +170,8 @@ RecurrentSnapshot HybridKVCache::snapshot_recurrent() const {
         const_cast<HybridKVCache*>(this)->flush_pending_restore();
     }
     RecurrentSnapshot snap;
-    snap.seq_len = seq_len_;
-    snap.token_history = token_history_;
+    snap.seq_len = seq_lens_[0];
+    snap.token_history = token_histories_[0];
     snap.gdn_conv.resize(gdn_.size());
     snap.gdn_ssm.resize(gdn_.size());
     for (size_t i = 0; i < gdn_.size(); ++i) {
@@ -136,8 +193,8 @@ RecurrentSnapshot HybridKVCache::snapshot_recurrent() const {
 
 void HybridKVCache::restore_recurrent(const RecurrentSnapshot& snap) {
     pending_restore_blits_.clear();
-    seq_len_ = snap.seq_len;
-    token_history_ = snap.token_history;
+    seq_lens_[0] = snap.seq_len;
+    token_histories_[0] = snap.token_history;
     for (size_t i = 0; i < gdn_.size(); ++i) {
         if (gdn_[i].conv_state && !snap.gdn_conv[i].empty()) {
             std::memcpy(gdn_[i].conv_state->cpu_ptr, snap.gdn_conv[i].data(), gdn_[i].conv_state->length);

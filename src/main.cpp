@@ -11,10 +11,12 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace nuomi;
@@ -31,7 +33,7 @@ Usage:
             [-p <prompt>] [--max-tokens 256] [--temp 1.0] [--top-p 0.95] [--top-k 20]
             [--mtp] [--no-mtp] [--draft-n 1] [--reasoning-effort high] [--ctx 8192] [--profile]
   nuomi serve -m <model.gguf> [--ple <ngram.gguf>] [--mmproj <mmproj.gguf>]
-              [--host 127.0.0.1] [--port 8080] [--mtp] [--draft-n 1] [--ctx 8192]
+              [--host 127.0.0.1] [--port 8080] [--draft-n 3] [--ctx 8192] [--slots 8]
   nuomi bench [--synthetic-35b | -m <model.gguf>]
   nuomi gen-synth -o <output_dir>
 )";
@@ -87,7 +89,7 @@ int cmd_inspect(int argc, char** argv) {
 int cmd_run(int argc, char** argv) {
     std::string model_path, ple_path, mmproj_path, image_path, prompt = "Hello!";
     std::string effort = "high";
-    uint32_t max_tokens = 128, top_k = 20, draft_n = 1, max_ctx = 8192;
+    uint32_t max_tokens = 128, top_k = 20, draft_n = 3, max_ctx = 8192;
     float temp = -1.0f, top_p = 0.95f;
     bool use_mtp = true;
     bool profile = false;
@@ -199,6 +201,7 @@ int cmd_serve(int argc, char** argv) {
     ServerConfig cfg;
     std::string model_path, ple_path, mmproj_path;
     uint32_t max_ctx = 8192;
+    uint32_t slots = 8;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "-m" || a == "--model") && i + 1 < argc) model_path = argv[++i];
@@ -208,19 +211,46 @@ int cmd_serve(int argc, char** argv) {
         else if (a == "--port" && i + 1 < argc) cfg.port = static_cast<uint16_t>(std::stoul(argv[++i]));
         else if (a == "--draft-n" && i + 1 < argc) cfg.draft_n = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (a == "--ctx" && i + 1 < argc) max_ctx = static_cast<uint32_t>(std::stoul(argv[++i]));
+        else if (a == "--slots" && i + 1 < argc) slots = static_cast<uint32_t>(std::stoul(argv[++i]));
         else if (a == "--no-mtp") cfg.use_mtp = false;
     }
     if (model_path.empty()) { std::cerr << "Error: -m <model.gguf> is required\n"; return 1; }
+    slots = std::max<uint32_t>(1, std::min<uint32_t>(slots, 16));
 
+    // slots == 1 keeps the single-sequence MTP path. slots > 1 uses one model
+    // with N sequence slots and the batched-decode scheduler (dense/output weights
+    // read once for all active requests; MTP is disabled in batched mode).
     auto ctx = MetalContext::create();
-    auto model = Qwen4ExpModel::load(*ctx, model_path, ple_path, max_ctx);
+    auto model = Qwen4ExpModel::load(*ctx, model_path, ple_path, max_ctx,
+                                     slots == 1 ? 1u : slots);
     auto tok = Tokenizer::from_gguf(model->files());
-    std::unique_ptr<VisionEncoder> vision;
-    if (!mmproj_path.empty()) vision = VisionEncoder::load(*ctx, mmproj_path);
 
-    OpenAIServer srv(*model, tok, vision.get(), cfg);
-    std::cout << "[NUOMI] Serving OpenAI API on http://" << cfg.host << ":" << cfg.port << "\n";
-    srv.run_blocking();
+    std::unique_ptr<MetalContext> vision_ctx;
+    std::unique_ptr<VisionEncoder> vision;
+    if (!mmproj_path.empty()) {
+        vision_ctx = MetalContext::create();
+        vision = VisionEncoder::load(*vision_ctx, mmproj_path);
+    }
+
+    // Optional startup readahead: the first prefill otherwise pays ~1 s of cold
+    // mmap page-in for the active weights. Opt in with NUOMI_PREFETCH=1.
+    if (const char* pf = std::getenv("NUOMI_PREFETCH"); pf && std::strcmp(pf, "0") != 0) {
+        Qwen4ExpModel* m = model.get();
+        std::thread([m] { m->prefetch_weights(); }).detach();
+        std::cout << "[NUOMI] Prefetching model weights in background (NUOMI_PREFETCH)\n";
+    }
+
+    std::cout << "[NUOMI] Serving OpenAI API on http://" << cfg.host << ":" << cfg.port
+              << " with " << slots << " slot(s)"
+              << (slots > 1 ? " (batched decode)" : "") << "\n";
+
+    if (slots > 1) {
+        OpenAIServer srv(std::move(model), std::move(ctx), tok, vision.get(), cfg);
+        srv.run_blocking();
+    } else {
+        OpenAIServer srv(*model, tok, vision.get(), cfg);
+        srv.run_blocking();
+    }
     return 0;
 }
 

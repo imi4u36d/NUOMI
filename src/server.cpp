@@ -235,7 +235,191 @@ OpenAIServer::OpenAIServer(Qwen4ExpModel& model,
                            const Tokenizer& tokenizer,
                            VisionEncoder* vision,
                            const ServerConfig& cfg)
-    : model_(model), tokenizer_(tokenizer), vision_(vision), cfg_(cfg) {}
+    : tokenizer_(tokenizer), vision_(vision), cfg_(cfg) {
+    slot_models_.push_back(&model);
+    slot_busy_.assign(1, 0);
+}
+
+OpenAIServer::OpenAIServer(std::vector<std::unique_ptr<Qwen4ExpModel>> models,
+                           std::vector<std::unique_ptr<MetalContext>> contexts,
+                           const Tokenizer& tokenizer,
+                           VisionEncoder* vision,
+                           const ServerConfig& cfg)
+    : owned_ctxs_(std::move(contexts)),
+      owned_models_(std::move(models)),
+      tokenizer_(tokenizer), vision_(vision), cfg_(cfg) {
+    slot_models_.reserve(owned_models_.size());
+    for (auto& m : owned_models_) slot_models_.push_back(m.get());
+    slot_busy_.assign(slot_models_.size(), 0);
+}
+
+OpenAIServer::OpenAIServer(std::unique_ptr<Qwen4ExpModel> model,
+                           std::unique_ptr<MetalContext> context,
+                           const Tokenizer& tokenizer,
+                           VisionEncoder* vision,
+                           const ServerConfig& cfg)
+    : batch_model_(model.get()),
+      owned_batch_model_(std::move(model)),
+      owned_batch_ctx_(std::move(context)),
+      tokenizer_(tokenizer), vision_(vision), cfg_(cfg) {
+    batch_mode_ = batch_model_ && batch_model_->cache().n_slots() > 1;
+}
+
+void OpenAIServer::submit_batch_job(std::shared_ptr<BatchJob> job) {
+    {
+        std::lock_guard<std::mutex> lk(sched_mu_);
+        pending_jobs_.push_back(std::move(job));
+    }
+    sched_cv_.notify_one();
+}
+
+void OpenAIServer::scheduler_loop() {
+    Qwen4ExpModel& m = *batch_model_;
+    const uint32_t NS = m.cache().n_slots();
+    const uint32_t vocab = m.hparams().n_vocab;
+    // Bound prefill work per iteration so other sequences keep decoding.
+    const uint32_t chunk = 512;
+    std::vector<std::shared_ptr<BatchJob>> active(NS);
+    std::vector<int32_t> toks;
+    std::vector<uint32_t> slots;
+    std::vector<float> logits;
+
+    while (batch_running_.load()) {
+        bool work = false;
+
+        // 1. Admit queued requests into free slots.
+        {
+            std::lock_guard<std::mutex> lk(sched_mu_);
+            while (!pending_jobs_.empty()) {
+                int free_slot = -1;
+                for (uint32_t i = 0; i < NS; ++i) if (!active[i]) { free_slot = static_cast<int>(i); break; }
+                if (free_slot < 0) break;
+                auto job = pending_jobs_.front();
+                pending_jobs_.pop_front();
+                job->t_start = std::chrono::steady_clock::now();
+                active[static_cast<size_t>(free_slot)] = job;
+                m.cache().reset(static_cast<uint32_t>(free_slot));
+                work = true;
+            }
+        }
+
+        // 2. Drop cancelled jobs.
+        for (uint32_t i = 0; i < NS; ++i) {
+            if (active[i] && active[i]->cancelled.load() && !active[i]->done) {
+                m.cache().reset(i);
+                active[i].reset();
+                work = true;
+            }
+        }
+
+        // 3. One prefill chunk (the final prompt token is fed through the decode
+        //    batch so we get logits for the first generated token).
+        bool prefilled = false;
+        for (uint32_t i = 0; i < NS && !prefilled; ++i) {
+            auto& job = active[i];
+            if (!job || job->done || job->cancelled.load()) continue;
+            const size_t P = job->prompt.size();
+            if (job->prompt_pos >= P) continue;
+            if (P == 1u) {
+                job->last_token = job->prompt[0];
+                job->prompt_pos = P;
+                work = true;
+                continue;
+            }
+            if (job->prompt_pos + 1u >= P) {
+                job->last_token = job->prompt[P - 1u];
+                job->prompt_pos = P;
+                work = true;
+                continue;
+            }
+            const size_t n = std::min<size_t>(chunk, P - 1u - job->prompt_pos);
+            std::vector<int32_t> part(job->prompt.begin() + job->prompt_pos,
+                                      job->prompt.begin() + job->prompt_pos + n);
+            m.prefill_slot(part, i);
+            job->prompt_pos += n;
+            prefilled = true;
+            work = true;
+        }
+
+        // 4. Decode all ready slots in one T<=NS forward.
+        toks.clear();
+        slots.clear();
+        bool any_sampling = false;
+        for (uint32_t i = 0; i < NS; ++i) {
+            auto& job = active[i];
+            if (!job || job->done || job->cancelled.load()) continue;
+            if (job->prompt_pos < job->prompt.size() || job->last_token < 0) continue;
+            toks.push_back(job->last_token);
+            slots.push_back(i);
+            any_sampling = any_sampling || !job->greedy;
+        }
+        if (!toks.empty()) {
+            m.forward_gpu_batch_decode(toks, slots, any_sampling ? &logits : nullptr, true);
+            const int32_t* ids = m.batch_argmax_ids();
+            for (size_t j = 0; j < toks.size(); ++j) {
+                const uint32_t slot = slots[j];
+                auto job = active[slot];
+                int32_t next = job->greedy
+                    ? ids[j]
+                    : job->sampler.sample(logits.data() + j * vocab, vocab);
+                auto now = std::chrono::steady_clock::now();
+                if (job->generated == 0u) {
+                    job->t_first = now;
+                    job->prefill_ms = std::chrono::duration<double, std::milli>(now - job->t_start).count();
+                }
+                const bool eos = tokenizer_.is_eos(next);
+                if (!eos) {
+                    {
+                        std::lock_guard<std::mutex> lk(job->m);
+                        job->tokens.push_back(next);
+                        job->generated += 1u;
+                    }
+                    job->cv.notify_all();
+                }
+                job->last_token = next;
+                if (eos || job->generated >= job->max_tokens) {
+                    job->decode_ms = std::chrono::duration<double, std::milli>(now - job->t_first).count();
+                    {
+                        std::lock_guard<std::mutex> lk(job->m);
+                        job->done = true;
+                    }
+                    job->cv.notify_all();
+                    m.cache().reset(slot);
+                    active[slot].reset();
+                }
+            }
+            work = true;
+        }
+
+        if (!work) {
+            std::unique_lock<std::mutex> lk(sched_mu_);
+            sched_cv_.wait_for(lk, std::chrono::milliseconds(2), [&] { return !pending_jobs_.empty(); });
+        }
+    }
+}
+
+int OpenAIServer::acquire_slot() {
+    std::unique_lock<std::mutex> lk(slot_mu_);
+    slot_cv_.wait(lk, [&] {
+        for (uint8_t b : slot_busy_) if (!b) return true;
+        return false;
+    });
+    for (size_t i = 0; i < slot_busy_.size(); ++i) {
+        if (!slot_busy_[i]) {
+            slot_busy_[i] = 1;
+            return static_cast<int>(i);
+        }
+    }
+    return 0;
+}
+
+void OpenAIServer::release_slot(int slot) {
+    {
+        std::lock_guard<std::mutex> lk(slot_mu_);
+        if (slot >= 0 && static_cast<size_t>(slot) < slot_busy_.size()) slot_busy_[slot] = 0;
+    }
+    slot_cv_.notify_one();
+}
 
 OpenAIServer::~OpenAIServer() {
     stop();
@@ -271,6 +455,10 @@ void OpenAIServer::start_async() {
     }
 
     running_.store(true);
+    if (batch_mode_) {
+        batch_running_.store(true);
+        sched_thread_ = std::thread(&OpenAIServer::scheduler_loop, this);
+    }
     accept_thread_ = std::thread(&OpenAIServer::accept_loop, this);
 }
 
@@ -281,6 +469,9 @@ void OpenAIServer::run_blocking() {
 
 void OpenAIServer::stop() {
     running_.store(false);
+    batch_running_.store(false);
+    sched_cv_.notify_all();
+    if (sched_thread_.joinable()) sched_thread_.join();
     if (listen_fd_ >= 0) {
         ::shutdown(listen_fd_, SHUT_RDWR);
         ::close(listen_fd_);
@@ -289,6 +480,112 @@ void OpenAIServer::stop() {
     if (accept_thread_.joinable()) {
         accept_thread_.join();
     }
+}
+
+void OpenAIServer::serve_batch_job(int cfd, const std::string& path, std::shared_ptr<BatchJob> job) {
+    auto drain = [&]() {
+        std::deque<int32_t> out;
+        {
+            std::unique_lock<std::mutex> lk(job->m);
+            job->cv.wait_for(lk, std::chrono::milliseconds(50),
+                             [&] { return !job->tokens.empty() || job->done; });
+            out.swap(job->tokens);
+        }
+        return out;
+    };
+
+    if (job->stream) {
+        std::string hdr =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream\r\n"
+            "Cache-Control: no-cache\r\n"
+            "Connection: close\r\n"
+            "Access-Control-Allow-Origin: *\r\n\r\n";
+        if (!send_all(cfd, hdr.data(), hdr.size())) { job->cancelled.store(true); return; }
+
+        uint32_t n_gen = 0;
+        std::string utf8_pending;
+        auto emit = [&](const std::string& piece) -> bool {
+            if (piece.empty()) return true;
+            std::string chunk;
+            if (path == "/v1/chat/completions") {
+                chunk = "data: {\"id\":\"nuomi-1\",\"object\":\"chat.completion.chunk\",\"model\":" +
+                        json_escape(cfg_.model_name) +
+                        ",\"choices\":[{\"index\":0,\"delta\":{\"content\":" + json_escape(piece) +
+                        "},\"finish_reason\":null}]}\n\n";
+            } else {
+                chunk = "data: {\"id\":\"nuomi-1\",\"object\":\"text_completion\",\"model\":" +
+                        json_escape(cfg_.model_name) + ",\"choices\":[{\"index\":0,\"text\":" +
+                        json_escape(piece) + ",\"finish_reason\":null}]}\n\n";
+            }
+            return send_all(cfd, chunk.data(), chunk.size());
+        };
+        while (true) {
+            auto out = drain();
+            for (int32_t tok : out) {
+                n_gen += 1;
+                utf8_pending += tokenizer_.decode_token(tok);
+                size_t cut = utf8_safe_len(utf8_pending);
+                if (cut == 0) continue;
+                std::string piece = utf8_pending.substr(0, cut);
+                utf8_pending.erase(0, cut);
+                if (!emit(piece)) { job->cancelled.store(true); return; }
+            }
+            if (job->done && out.empty()) break;
+            if (job->cancelled.load()) return;
+        }
+        if (!utf8_pending.empty()) emit(utf8_pending);
+        {
+            double dec_ms = job->decode_ms > 0 ? job->decode_ms : 0.0;
+            double pre_ms = job->prefill_ms > 0 ? job->prefill_ms : 0.0;
+            std::ostringstream met;
+            met << "event: metrics\ndata: {\"usage\":{\"prompt_tokens\":" << job->prompt.size()
+                << ",\"completion_tokens\":" << n_gen
+                << ",\"total_tokens\":" << (job->prompt.size() + n_gen) << "}"
+                << ",\"timings\":{\"prefill_ms\":" << pre_ms
+                << ",\"prefill_tok_s\":" << (pre_ms > 0 ? job->prompt.size() * 1000.0 / pre_ms : 0.0)
+                << ",\"decode_ms\":" << dec_ms
+                << ",\"decode_tok_s\":" << (dec_ms > 0 ? n_gen * 1000.0 / dec_ms : 0.0) << "}}\n\n";
+            std::string ms = met.str();
+            send_all(cfd, ms.data(), ms.size());
+        }
+        const std::string done = "data: [DONE]\n\n";
+        send_all(cfd, done.data(), done.size());
+        return;
+    }
+
+    std::string full_text;
+    while (true) {
+        auto out = drain();
+        for (int32_t tok : out) full_text += tokenizer_.decode_token(tok);
+        if (job->done && out.empty()) break;
+        if (job->cancelled.load()) return;
+    }
+    uint32_t n_gen = 0;
+    {
+        std::lock_guard<std::mutex> lk(job->m);
+        n_gen = job->generated;
+    }
+    std::ostringstream out;
+    if (path == "/v1/chat/completions") {
+        out << "{\"id\":\"nuomi-1\",\"object\":\"chat.completion\",\"model\":" << json_escape(cfg_.model_name)
+            << ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
+            << json_escape(full_text) << "},\"finish_reason\":\"stop\"}]";
+    } else {
+        out << "{\"id\":\"nuomi-1\",\"object\":\"text_completion\",\"model\":" << json_escape(cfg_.model_name)
+            << ",\"choices\":[{\"index\":0,\"text\":" << json_escape(full_text)
+            << ",\"finish_reason\":\"stop\"}]";
+    }
+    out << ",\"usage\":{\"prompt_tokens\":" << job->prompt.size()
+        << ",\"completion_tokens\":" << n_gen
+        << ",\"total_tokens\":" << (job->prompt.size() + n_gen) << "}";
+    double dec_ms = job->decode_ms > 0 ? job->decode_ms : 0.0;
+    double pre_ms = job->prefill_ms > 0 ? job->prefill_ms : 0.0;
+    out << ",\"timings\":{\"prefill_ms\":" << pre_ms
+        << ",\"prefill_tok_s\":" << (pre_ms > 0 ? job->prompt.size() * 1000.0 / pre_ms : 0.0)
+        << ",\"decode_ms\":" << dec_ms
+        << ",\"decode_tok_s\":" << (dec_ms > 0 ? n_gen * 1000.0 / dec_ms : 0.0) << "}}";
+    send_http_response(cfd, 200, "OK", "application/json", out.str());
 }
 
 void OpenAIServer::accept_loop() {
@@ -372,9 +669,10 @@ void OpenAIServer::handle_client(int cfd) {
         JsonVal req = JsonParser(body).parse();
         bool stream = req.get_bool("stream", false);
         uint32_t max_tokens = static_cast<uint32_t>(std::max(1.0, req.get_num("max_tokens", 256.0)));
-        float temp = static_cast<float>(req.get_num("temperature", model_.hparams().default_temp));
-        float top_p = static_cast<float>(req.get_num("top_p", model_.hparams().default_top_p));
-        uint32_t top_k = static_cast<uint32_t>(req.get_num("top_k", model_.hparams().default_top_k));
+        const auto& hp0 = (batch_mode_ ? batch_model_ : slot_models_.front())->hparams();
+        float temp = static_cast<float>(req.get_num("temperature", hp0.default_temp));
+        float top_p = static_cast<float>(req.get_num("top_p", hp0.default_top_p));
+        uint32_t top_k = static_cast<uint32_t>(req.get_num("top_k", hp0.default_top_k));
         std::string effort = req.get_str("reasoning_effort", "high");
 
         std::string prompt_text;
@@ -405,8 +703,27 @@ void OpenAIServer::handle_client(int cfd) {
         if (prompt_ids.empty()) prompt_ids.push_back(0);
 
         Sampler sampler({temp, top_p, top_k, 0.0f, 42});
-        std::lock_guard<std::mutex> lk(infer_mtx_);
-        model_.cache().reset();
+        // Greedy requests must use the GPU-resident argmax path, otherwise the MTP
+        // draft chain falls back to per-draft batches and every token re-samples
+        // 248k logits on the CPU.
+        const bool greedy_gpu = (temp <= 0.0f);
+
+        if (batch_mode_) {
+            auto job = std::make_shared<BatchJob>();
+            job->prompt = prompt_ids;
+            job->max_tokens = max_tokens;
+            job->greedy = greedy_gpu;
+            job->stream = stream;
+            job->sampler = Sampler({temp, top_p, top_k, 0.0f, 42});
+            submit_batch_job(job);
+            serve_batch_job(cfd, path, job);
+            return;
+        }
+
+        const int slot = acquire_slot();
+        SlotGuard slot_guard{this, slot};
+        Qwen4ExpModel& model = *slot_models_[slot];
+        model.cache().reset();
 
         SpeculativeStats stats;
         std::string full_text;
@@ -438,7 +755,7 @@ void OpenAIServer::handle_client(int cfd) {
                 }
                 return send_all(cfd, chunk.data(), chunk.size());
             };
-            model_.generate_speculative(
+            model.generate_speculative(
                 prompt_ids, max_tokens, cfg_.use_mtp ? cfg_.draft_n : 0,
                 [&](const float* logits, uint32_t vocab) { return sampler.sample(logits, vocab); },
                 [&](int32_t tok) {
@@ -453,7 +770,7 @@ void OpenAIServer::handle_client(int cfd) {
                     utf8_pending.erase(0, cut);
                     return sse_emit(emit);
                 },
-                &stats);
+                &stats, greedy_gpu);
             if (!utf8_pending.empty()) sse_emit(utf8_pending);
 
             {
@@ -473,7 +790,7 @@ void OpenAIServer::handle_client(int cfd) {
             std::string done = "data: [DONE]\n\n";
             send_all(cfd, done.data(), done.size());
         } else {
-            auto gen = model_.generate_speculative(
+            auto gen = model.generate_speculative(
                 prompt_ids, max_tokens, cfg_.use_mtp ? cfg_.draft_n : 0,
                 [&](const float* logits, uint32_t vocab) { return sampler.sample(logits, vocab); },
                 [&](int32_t tok) {
@@ -481,7 +798,7 @@ void OpenAIServer::handle_client(int cfd) {
                     full_text += tokenizer_.decode_token(tok);
                     return true;
                 },
-                &stats);
+                &stats, greedy_gpu);
 
             double dec_tok_s = (stats.decode_ms > 0) ? (gen.size() * 1000.0 / stats.decode_ms) : 0.0;
             double pre_tok_s = (stats.prefill_ms > 0) ? (prompt_ids.size() * 1000.0 / stats.prefill_ms) : 0.0;

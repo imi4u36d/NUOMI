@@ -37,10 +37,15 @@ class HybridKVCache {
 public:
     static std::unique_ptr<HybridKVCache> create(MetalContext& ctx,
                                                  const Qwen4HParams& hp,
-                                                 uint32_t max_ctx);
+                                                 uint32_t max_ctx,
+                                                 uint32_t n_slots = 1);
+
+    uint32_t n_slots() const { return n_slots_; }
 
     void reset();
-    void truncate(uint32_t new_seq_len);
+    void reset(uint32_t slot);
+    void truncate(uint32_t new_seq_len);            // slot 0
+    void truncate(uint32_t slot, uint32_t new_seq_len);
 
     // MTP rollback support (host-side snapshot + zero-replay GPU verify checkpoints)
     static constexpr uint32_t MAX_CKPT_SLOTS = 8;
@@ -52,19 +57,29 @@ public:
     std::vector<BlitCopy> take_pending_restore_blits();
     void flush_pending_restore();
 
-    uint32_t max_ctx() const { return max_ctx_; }
-    uint32_t seq_len() const { return seq_len_; }
-    void set_seq_len(uint32_t n) { seq_len_ = n; }
+    uint32_t max_ctx() const { return max_ctx_; }   // per-slot context capacity
+    uint32_t seq_len(uint32_t slot = 0) const { return seq_lens_[slot]; }
+    void set_seq_len(uint32_t n) { seq_lens_[0] = n; }
+    void set_seq_len(uint32_t slot, uint32_t n) { seq_lens_[slot] = n; }
+    // Byte offsets of a slot's private state inside each buffer.
+    size_t qsa_kv_slot_offset(uint32_t il, uint32_t slot) const;
+    size_t qsa_idx_raw_slot_offset(uint32_t il, uint32_t slot) const;
+    size_t qsa_idx_pos_slot_offset(uint32_t il, uint32_t slot) const;
+    size_t qsa_idx_pool_slot_offset(uint32_t il, uint32_t slot) const;
+    size_t gdn_conv_slot_offset(uint32_t il, uint32_t slot) const;
+    size_t gdn_ssm_slot_offset(uint32_t il, uint32_t slot) const;
+    size_t ple_conv_slot_offset(uint32_t slot) const;
 
     // For MTP blk.40 its own QSA cache tracks trunk_len + mtp_step
     uint32_t mtp_seq_len() const { return mtp_seq_len_; }
     void set_mtp_seq_len(uint32_t n) { mtp_seq_len_ = n; }
 
-    int32_t pos_offset() const { return pos_offset_; }
-    void set_pos_offset(int32_t off) { pos_offset_ = off; }
+    int32_t pos_offset(uint32_t slot = 0) const { return pos_offsets_[slot]; }
+    void set_pos_offset(int32_t off) { pos_offsets_[0] = off; }
+    void set_pos_offset(uint32_t slot, int32_t off) { pos_offsets_[slot] = off; }
 
-    std::vector<int32_t>& token_history() { return token_history_; }
-    const std::vector<int32_t>& token_history() const { return token_history_; }
+    std::vector<int32_t>& token_history(uint32_t slot = 0) { return token_histories_[slot]; }
+    const std::vector<int32_t>& token_history(uint32_t slot = 0) const { return token_histories_[slot]; }
 
     QSALayerCache& qsa_layer(uint32_t il) { return qsa_[il]; }
     const QSALayerCache& qsa_layer(uint32_t il) const { return qsa_[il]; }
@@ -90,10 +105,17 @@ public:
 private:
     MetalContext* ctx_ = nullptr;
     uint32_t max_ctx_ = 0;
-    uint32_t seq_len_ = 0;
+    uint32_t n_slots_ = 1;
+    // Per-slot geometry (bytes / element counts) for offset helpers.
+    uint32_t conv_dim_ = 0;
+    uint32_t conv_state_elems_ = 0;
+    uint32_t ssm_state_elems_ = 0;
+    uint32_t ple_conv_elems_ = 0;
+    uint32_t n_pools_ = 0;
+    std::vector<uint32_t> seq_lens_;
     uint32_t mtp_seq_len_ = 0;
-    int32_t pos_offset_ = 0;
-    std::vector<int32_t> token_history_;
+    std::vector<int32_t> pos_offsets_;
+    std::vector<std::vector<int32_t>> token_histories_;
     std::vector<QSALayerCache> qsa_;
     std::vector<GDNLayerCache> gdn_;
     std::shared_ptr<MetalBuffer> ple_conv_;

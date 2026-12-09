@@ -1718,6 +1718,86 @@ kernel void gemv_m_##NAME##_sk4(                                                
     }                                                                                                  \
 }                                                                                                      \
                                                                                                        \
+kernel void gemv_m8_2r_##NAME(                                                                         \
+    const device float* X   [[buffer(0)]],                                                             \
+    const device uint8_t* W [[buffer(1)]],                                                             \
+    device float* Y         [[buffer(2)]],                                                             \
+    constant GemvParams& p  [[buffer(3)]],                                                             \
+    uint  tgid              [[threadgroup_position_in_grid]],                                          \
+    uint  sgid              [[simdgroup_index_in_threadgroup]],                                        \
+    uint  lane              [[thread_index_in_simdgroup]])                                             \
+{                                                                                                      \
+    TG_SETUP(128u)                                                                                     \
+    uint row0 = tgid * 8u + sgid * 2u;                                                                 \
+    if (row0 >= p.N) return;                                                                           \
+    bool has1 = (row0 + 1u) < p.N;                                                                     \
+    size_t row_bytes = (size_t(p.K) * (STEP_BYTES)) >> 8;                                              \
+    const device uint8_t* w0 = W + size_t(row0) * row_bytes;                                           \
+    const device uint8_t* w1 = has1 ? (w0 + row_bytes) : w0;                                           \
+    const uint M = min(p.M, 8u);                                                                       \
+    float a0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};                                   \
+    float a1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};                                   \
+    if ((p.K & 255u) == 0u) {                                                                          \
+        for (uint k0 = 0; k0 < p.K; k0 += 256u) {                                                      \
+            float4 xv0[8], xv1[8];                                                                     \
+            _Pragma("unroll")                                                                          \
+            for (uint m = 0; m < 8u; ++m) {                                                            \
+                if (m < M) LOAD_X4_FN(X + size_t(m) * size_t(p.K) + k0, lane, xv0[m], xv1[m]);         \
+            }                                                                                          \
+            size_t boff = size_t(k0 >> 8) * (STEP_BYTES);                                              \
+            float4 ww0, ww1; float sc, nm;                                                             \
+            UNPACK8_FN(w0 + boff, lane, ww0, ww1, sc, nm);                                             \
+            _Pragma("unroll")                                                                          \
+            for (uint m = 0; m < 8u; ++m) {                                                            \
+                if (m < M) a0[m] += eval_unpack8(ww0, ww1, sc, nm, xv0[m], xv1[m], sum_x8(xv0[m], xv1[m])); \
+            }                                                                                          \
+            if (has1) {                                                                                \
+                UNPACK8_FN(w1 + boff, lane, ww0, ww1, sc, nm);                                         \
+                _Pragma("unroll")                                                                      \
+                for (uint m = 0; m < 8u; ++m) {                                                        \
+                    if (m < M) a1[m] += eval_unpack8(ww0, ww1, sc, nm, xv0[m], xv1[m], sum_x8(xv0[m], xv1[m])); \
+                }                                                                                      \
+            }                                                                                          \
+        }                                                                                              \
+    } else {                                                                                           \
+        for (uint k0 = 0; k0 < p.K; k0 += 256u) {                                                      \
+            size_t boff = size_t(k0 >> 8) * (STEP_BYTES);                                              \
+            float w[8]; uint idx[8];                                                                   \
+            DECODE_FN(w0 + boff, lane, p.K - k0, w, idx);                                              \
+            for (uint m = 0; m < M; ++m) {                                                             \
+                const device float* xm = X + size_t(m) * size_t(p.K) + k0;                             \
+                float s = 0.0f;                                                                        \
+                for (uint j = 0; j < 8; ++j) {                                                         \
+                    if (k0 + idx[j] < p.K) s = fma(w[j], xm[idx[j]], s);                               \
+                }                                                                                      \
+                a0[m] += s;                                                                            \
+            }                                                                                          \
+            if (has1) {                                                                                \
+                DECODE_FN(w1 + boff, lane, p.K - k0, w, idx);                                          \
+                for (uint m = 0; m < M; ++m) {                                                         \
+                    const device float* xm = X + size_t(m) * size_t(p.K) + k0;                         \
+                    float s = 0.0f;                                                                    \
+                    for (uint j = 0; j < 8; ++j) {                                                     \
+                        if (k0 + idx[j] < p.K) s = fma(w[j], xm[idx[j]], s);                           \
+                    }                                                                                  \
+                    a1[m] += s;                                                                        \
+                }                                                                                      \
+            }                                                                                          \
+        }                                                                                              \
+    }                                                                                                  \
+    _Pragma("unroll")                                                                                  \
+    for (uint m = 0; m < 8u; ++m) {                                                                    \
+        if (m < M) {                                                                                   \
+            float s0 = simd_sum(a0[m]);                                                                \
+            float s1 = has1 ? simd_sum(a1[m]) : 0.0f;                                                  \
+            if (lane == 0) {                                                                           \
+                Y[size_t(m) * size_t(p.N) + row0] = s0;                                                \
+                if (has1) Y[size_t(m) * size_t(p.N) + row0 + 1u] = s1;                                 \
+            }                                                                                          \
+        }                                                                                              \
+    }                                                                                                  \
+}                                                                                                      \
+                                                                                                       \
 kernel void gemv_gate_up_swiglu_##NAME(                                                                \
     const device float* X       [[buffer(0)]],                                                         \
     const device uint8_t* W_gate[[buffer(1)]],                                                         \
@@ -2661,9 +2741,9 @@ kernel void moe_down_grouped_##NAME(                                            
     uint  sgid                       [[simdgroup_index_in_threadgroup]],                               \
     uint  lane                       [[thread_index_in_simdgroup]])                                    \
 {                                                                                                      \
+    TG_SETUP(256u)                                                                                     \
     uint row0 = tgid.x * 4u;                                                                           \
     if (row0 >= p.N) return;                                                                           \
-    TG_SETUP(256u)                                                                                     \
     uint n_rem = min(4u, p.N - row0);                                                                  \
     size_t row_bytes = (size_t(p.K) * (STEP_BYTES)) >> 8;                                              \
     uint n_uniq = uniq_meta[0];                                                                        \
@@ -2887,3 +2967,182 @@ DEFINE_QUANT_KERNELS(iq2_xs,  BS_IQ2_XS,      decode8_iq2_xs,  dot8_iq2_xs,     
 DEFINE_QUANT_KERNELS(iq2_s,   BS_IQ2_S,       decode8_iq2_s,   dot8_iq2_s,         unpack8_iq2_s,         load_x8_contig,  load_x4_contig,  TG_SETUP_NONE)
 DEFINE_QUANT_KERNELS(iq1_s,   BS_IQ1_S,       decode8_iq1_s,   dot8_iq1_s,         unpack8_iq1_s,         load_x8_contig,  load_x4_contig,  TG_SETUP_NONE)
 DEFINE_QUANT_KERNELS(iq1_m,   BS_IQ1_M,       decode8_iq1_m,   dot8_iq1_m,         unpack8_iq1_m,         load_x8_contig,  load_x4_contig,  TG_SETUP_NONE)
+
+// ---------------- Expert-major grouped MoE (large-T prefill) ----------------
+// Metadata layout (uint32, produced by moe_build_expert_groups):
+//   meta[0] = n_uniq, meta[1] = n_entries, meta[2] = entry_base, meta[3] = 0
+//   record u at 4 + u*4: [0]=eid, [1]=count, [2]=entry offset, [3]=0
+//   entry list at entry_base + i: (token << 8) | slot
+// Unlike the M<=4 grouped path, these kernels tolerate arbitrary token counts and
+// pop<3 expert groups; each weight block is unpacked once and reused across up to
+// four tokens that selected the same expert.
+
+#define DEFINE_MOE_GROUPED_X(NAME, STEP_BYTES, UNPACK8_FN, LOAD_X4_FN, TG_SETUP)                       \
+kernel void moe_gate_up_swiglu_x_##NAME(                                                               \
+    const device float* X            [[buffer(0)]],                                                    \
+    const device uint8_t* W_gate     [[buffer(1)]],                                                    \
+    const device uint8_t* W_up       [[buffer(2)]],                                                    \
+    const device uint32_t* meta      [[buffer(3)]],                                                    \
+    device float* Y_act              [[buffer(4)]],                                                    \
+    constant MoeGemvParams& p        [[buffer(5)]],                                                    \
+    uint3 tgid                       [[threadgroup_position_in_grid]],                                 \
+    uint  sgid                       [[simdgroup_index_in_threadgroup]],                               \
+    uint  lane                       [[thread_index_in_simdgroup]])                                    \
+{                                                                                                      \
+    TG_SETUP(128u)                                                                                     \
+    uint u = tgid.y;                                                                                   \
+    if (u >= meta[0]) return;                                                                          \
+    uint row0 = tgid.x * 8u + sgid * 2u;                                                               \
+    if (row0 >= p.N) return;                                                                           \
+    bool has1 = (row0 + 1u) < p.N;                                                                     \
+    uint eid   = meta[4u + u * 4u + 0u];                                                               \
+    uint cnt   = meta[4u + u * 4u + 1u];                                                               \
+    uint off   = meta[4u + u * 4u + 2u];                                                               \
+    uint ebase = meta[2u];                                                                             \
+    size_t row_bytes = (size_t(p.K) * (STEP_BYTES)) >> 8;                                              \
+    size_t w_off0 = size_t(eid) * size_t(p.expert_stride_bytes) + size_t(row0) * row_bytes;            \
+    const device uint8_t* wg0 = W_gate + w_off0;                                                       \
+    const device uint8_t* wu0 = W_up   + w_off0;                                                       \
+    const device uint8_t* wg1 = has1 ? (wg0 + row_bytes) : wg0;                                        \
+    const device uint8_t* wu1 = has1 ? (wu0 + row_bytes) : wu0;                                        \
+    for (uint c = 0; c < cnt; c += 4u) {                                                               \
+        uint nt = min(4u, cnt - c);                                                                    \
+        uint tok[4]; uint slot[4];                                                                     \
+        for (uint j = 0; j < 4u; ++j) {                                                                \
+            uint e = (j < nt) ? meta[ebase + off + c + j] : 0u;                                        \
+            tok[j] = e >> 8; slot[j] = e & 0xFFu;                                                      \
+        }                                                                                              \
+        float ag0[4] = {0.0f, 0.0f, 0.0f, 0.0f};                                                       \
+        float au0[4] = {0.0f, 0.0f, 0.0f, 0.0f};                                                       \
+        float ag1[4] = {0.0f, 0.0f, 0.0f, 0.0f};                                                       \
+        float au1[4] = {0.0f, 0.0f, 0.0f, 0.0f};                                                       \
+        for (uint k0 = 0; k0 < p.K; k0 += 256u) {                                                      \
+            float4 xv0[4], xv1[4]; float sx[4];                                                        \
+            for (uint j = 0; j < 4u; ++j) {                                                            \
+                const device float* xp = X + (size_t(tok[j]) * size_t(p.K)) + k0;                      \
+                LOAD_X4_FN(xp, lane, xv0[j], xv1[j]);                                                  \
+                sx[j] = sum_x8(xv0[j], xv1[j]);                                                        \
+            }                                                                                          \
+            size_t coff = size_t(k0 >> 8) * (STEP_BYTES);                                              \
+            float4 ww0, ww1; float sc, nm;                                                             \
+            UNPACK8_FN(wg0 + coff, lane, ww0, ww1, sc, nm);                                            \
+            for (uint j = 0; j < 4u; ++j) if (j < nt) ag0[j] += eval_unpack8(ww0, ww1, sc, nm, xv0[j], xv1[j], sx[j]); \
+            UNPACK8_FN(wu0 + coff, lane, ww0, ww1, sc, nm);                                            \
+            for (uint j = 0; j < 4u; ++j) if (j < nt) au0[j] += eval_unpack8(ww0, ww1, sc, nm, xv0[j], xv1[j], sx[j]); \
+            if (has1) {                                                                                \
+                UNPACK8_FN(wg1 + coff, lane, ww0, ww1, sc, nm);                                        \
+                for (uint j = 0; j < 4u; ++j) if (j < nt) ag1[j] += eval_unpack8(ww0, ww1, sc, nm, xv0[j], xv1[j], sx[j]); \
+                UNPACK8_FN(wu1 + coff, lane, ww0, ww1, sc, nm);                                        \
+                for (uint j = 0; j < 4u; ++j) if (j < nt) au1[j] += eval_unpack8(ww0, ww1, sc, nm, xv0[j], xv1[j], sx[j]); \
+            }                                                                                          \
+        }                                                                                              \
+        for (uint j = 0; j < 4u; ++j) {                                                                \
+            if (j >= nt) break;                                                                        \
+            float sg0 = simd_sum(ag0[j]);                                                              \
+            float su0 = simd_sum(au0[j]);                                                              \
+            float sg1 = has1 ? simd_sum(ag1[j]) : 0.0f;                                                \
+            float su1 = has1 ? simd_sum(au1[j]) : 0.0f;                                                \
+            if (lane == 0) {                                                                           \
+                size_t yb = (size_t(tok[j]) * p.top_k + slot[j]) * size_t(p.N) + row0;                 \
+                Y_act[yb] = (sg0 / (1.0f + exp(-sg0))) * su0;                                          \
+                if (has1) Y_act[yb + 1u] = (sg1 / (1.0f + exp(-sg1))) * su1;                           \
+            }                                                                                          \
+        }                                                                                              \
+    }                                                                                                  \
+}                                                                                                      \
+                                                                                                       \
+kernel void moe_down_slots_x_##NAME(                                                                   \
+    const device float* X            [[buffer(0)]],                                                    \
+    const device uint8_t* W          [[buffer(1)]],                                                    \
+    const device uint32_t* meta      [[buffer(2)]],                                                    \
+    device float* Yslots             [[buffer(3)]],                                                    \
+    constant MoeGemvParams& p        [[buffer(4)]],                                                    \
+    uint2 tgid                       [[threadgroup_position_in_grid]],                                 \
+    uint  sgid                       [[simdgroup_index_in_threadgroup]],                               \
+    uint  lane                       [[thread_index_in_simdgroup]])                                    \
+{                                                                                                      \
+    TG_SETUP(256u)                                                                                     \
+    uint row0 = tgid.x * 4u;                                                                           \
+    if (row0 >= p.N) return;                                                                           \
+    uint n_rem = min(4u, p.N - row0);                                                                  \
+    size_t row_bytes = (size_t(p.K) * (STEP_BYTES)) >> 8;                                              \
+    uint n_uniq = meta[0];                                                                             \
+    uint ebase  = meta[2];                                                                             \
+    for (uint u = sgid; u < n_uniq; u += 8u) {                                                         \
+        uint eid = meta[4u + u * 4u + 0u];                                                             \
+        uint cnt = meta[4u + u * 4u + 1u];                                                             \
+        uint off = meta[4u + u * 4u + 2u];                                                             \
+        size_t w_off0 = size_t(eid) * size_t(p.expert_stride_bytes) + size_t(row0) * row_bytes;        \
+        const device uint8_t* w0 = W + w_off0;                                                         \
+        const device uint8_t* w1 = (n_rem > 1u) ? (w0 + row_bytes) : w0;                               \
+        const device uint8_t* w2 = (n_rem > 2u) ? (w1 + row_bytes) : w0;                               \
+        const device uint8_t* w3 = (n_rem > 3u) ? (w2 + row_bytes) : w0;                               \
+        for (uint c = 0; c < cnt; c += 4u) {                                                           \
+            uint nt = min(4u, cnt - c);                                                                \
+            uint tok[4]; uint slot[4];                                                                 \
+            for (uint j = 0; j < 4u; ++j) {                                                            \
+                uint e = (j < nt) ? meta[ebase + off + c + j] : 0u;                                    \
+                tok[j] = e >> 8; slot[j] = e & 0xFFu;                                                  \
+            }                                                                                          \
+            float a0[4] = {0.0f, 0.0f, 0.0f, 0.0f};                                                    \
+            float a1[4] = {0.0f, 0.0f, 0.0f, 0.0f};                                                    \
+            float a2[4] = {0.0f, 0.0f, 0.0f, 0.0f};                                                    \
+            float a3[4] = {0.0f, 0.0f, 0.0f, 0.0f};                                                    \
+            for (uint k0 = 0; k0 < p.K; k0 += 256u) {                                                  \
+                float4 xv0[4], xv1[4]; float sx[4];                                                    \
+                for (uint j = 0; j < 4u; ++j) {                                                        \
+                    const device float* xp = X + ((size_t(tok[j]) * p.top_k + slot[j]) * size_t(p.K)) + k0; \
+                    LOAD_X4_FN(xp, lane, xv0[j], xv1[j]);                                              \
+                    sx[j] = sum_x8(xv0[j], xv1[j]);                                                    \
+                }                                                                                      \
+                size_t coff = size_t(k0 >> 8) * (STEP_BYTES);                                          \
+                float4 ww0, ww1; float sc, nm;                                                         \
+                UNPACK8_FN(w0 + coff, lane, ww0, ww1, sc, nm);                                         \
+                for (uint j = 0; j < 4u; ++j) if (j < nt) a0[j] += eval_unpack8(ww0, ww1, sc, nm, xv0[j], xv1[j], sx[j]); \
+                if (n_rem > 1u) {                                                                      \
+                    UNPACK8_FN(w1 + coff, lane, ww0, ww1, sc, nm);                                     \
+                    for (uint j = 0; j < 4u; ++j) if (j < nt) a1[j] += eval_unpack8(ww0, ww1, sc, nm, xv0[j], xv1[j], sx[j]); \
+                }                                                                                      \
+                if (n_rem > 2u) {                                                                      \
+                    UNPACK8_FN(w2 + coff, lane, ww0, ww1, sc, nm);                                     \
+                    for (uint j = 0; j < 4u; ++j) if (j < nt) a2[j] += eval_unpack8(ww0, ww1, sc, nm, xv0[j], xv1[j], sx[j]); \
+                }                                                                                      \
+                if (n_rem > 3u) {                                                                      \
+                    UNPACK8_FN(w3 + coff, lane, ww0, ww1, sc, nm);                                     \
+                    for (uint j = 0; j < 4u; ++j) if (j < nt) a3[j] += eval_unpack8(ww0, ww1, sc, nm, xv0[j], xv1[j], sx[j]); \
+                }                                                                                      \
+            }                                                                                          \
+            for (uint j = 0; j < 4u; ++j) {                                                            \
+                if (j >= nt) break;                                                                    \
+                float s0 = simd_sum(a0[j]);                                                            \
+                float s1 = (n_rem > 1u) ? simd_sum(a1[j]) : 0.0f;                                      \
+                float s2 = (n_rem > 2u) ? simd_sum(a2[j]) : 0.0f;                                      \
+                float s3 = (n_rem > 3u) ? simd_sum(a3[j]) : 0.0f;                                      \
+                if (lane == 0) {                                                                       \
+                    size_t yb = (size_t(tok[j]) * p.top_k + slot[j]) * size_t(p.N) + row0;             \
+                    Yslots[yb] = s0;                                                                   \
+                    if (n_rem > 1u) Yslots[yb + 1u] = s1;                                              \
+                    if (n_rem > 2u) Yslots[yb + 2u] = s2;                                              \
+                    if (n_rem > 3u) Yslots[yb + 3u] = s3;                                              \
+                }                                                                                      \
+            }                                                                                          \
+        }                                                                                              \
+    }                                                                                                  \
+}
+
+DEFINE_MOE_GROUPED_X(f32,     1024u,          unpack8_f32,     load_x4_contig,  TG_SETUP_NONE)
+DEFINE_MOE_GROUPED_X(f16,     512u,           unpack8_f16,     load_x4_contig,  TG_SETUP_NONE)
+DEFINE_MOE_GROUPED_X(bf16,    512u,           unpack8_bf16,    load_x4_contig,  TG_SETUP_NONE)
+DEFINE_MOE_GROUPED_X(q8_0,    (8u * 34u),     unpack8_q8_0,    load_x4_contig,  TG_SETUP_NONE)
+DEFINE_MOE_GROUPED_X(q4_k,    BS_Q4_K,        unpack8_q4_k,    load_x4_contig,  TG_SETUP_NONE)
+DEFINE_MOE_GROUPED_X(q5_k,    BS_Q5_K,        unpack8_q5_k,    load_x4_contig,  TG_SETUP_NONE)
+DEFINE_MOE_GROUPED_X(q6_k,    BS_Q6_K,        unpack8_q6_k,    load_x4_contig,  TG_SETUP_NONE)
+DEFINE_MOE_GROUPED_X(iq4_nl,  (8u * 18u),     unpack8_iq4_nl,  load_x4_split32, TG_SETUP_NONE)
+DEFINE_MOE_GROUPED_X(iq4_xs,  BS_IQ4_XS,      unpack8_iq4_xs,  load_x4_split32, TG_SETUP_NONE)
+DEFINE_MOE_GROUPED_X(iq3_xxs, BS_IQ3_XXS,     UNPACK8_IQ3_XXS_TG, load_x4_contig, TG_SETUP_IQ3_XXS)
+DEFINE_MOE_GROUPED_X(iq3_s,   BS_IQ3_S,       unpack8_iq3_s,   load_x4_contig,  TG_SETUP_NONE)
+DEFINE_MOE_GROUPED_X(iq2_xxs, BS_IQ2_XXS,     unpack8_iq2_xxs, load_x4_contig,  TG_SETUP_NONE)
+DEFINE_MOE_GROUPED_X(iq2_xs,  BS_IQ2_XS,      unpack8_iq2_xs,  load_x4_contig,  TG_SETUP_NONE)
+DEFINE_MOE_GROUPED_X(iq2_s,   BS_IQ2_S,       unpack8_iq2_s,   load_x4_contig,  TG_SETUP_NONE)
+DEFINE_MOE_GROUPED_X(iq1_s,   BS_IQ1_S,       unpack8_iq1_s,   load_x4_contig,  TG_SETUP_NONE)
+DEFINE_MOE_GROUPED_X(iq1_m,   BS_IQ1_M,       unpack8_iq1_m,   load_x4_contig,  TG_SETUP_NONE)

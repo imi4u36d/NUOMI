@@ -184,6 +184,30 @@ int main() {
         auto rlog   = ctx->alloc_shared(T * n_exp * 4, true);
         auto eids   = ctx->alloc_shared(T * top_k * 4, true);
         auto ewts   = ctx->alloc_shared(T * top_k * 4, true);
+        auto moe_meta  = ctx->alloc_shared((4 + 4 * (size_t)n_exp + (size_t)T * top_k) * 4, true);
+        auto moe_slots = ctx->alloc_shared((size_t)T * top_k * E * 4, true);
+        {
+            // Realistic (uniform-random) expert routing: with all-zero bench weights the
+            // router logits collapse to a tie and only experts 0..7 are ever read, which
+            // drastically understates prefill MoE weight traffic.
+            auto* id = static_cast<uint32_t*>(eids->cpu_ptr);
+            auto* wt = static_cast<float*>(ewts->cpu_ptr);
+            uint64_t s = 0x9E3779B97F4A7C15ull;
+            for (uint32_t t = 0; t < T; ++t) {
+                for (uint32_t k = 0; k < top_k; ++k) {
+                    s ^= s << 13; s ^= s >> 7; s ^= s << 17;
+                    id[t * top_k + k] = static_cast<uint32_t>((s >> 17) % n_exp);
+                    wt[t * top_k + k] = 1.0f / top_k;
+                }
+                for (uint32_t k = 0; k < top_k; ++k) {
+                    for (uint32_t j = 0; j < k; ++j) {
+                        if (id[t * top_k + k] == id[t * top_k + j]) {
+                            id[t * top_k + k] = (id[t * top_k + k] + 37u) % n_exp;
+                        }
+                    }
+                }
+            }
+        }
         auto mg     = ctx->alloc_shared(T * top_k * ff_exp * 4, true);
         auto mu     = ctx->alloc_shared(T * top_k * ff_exp * 4, true);
         auto mact   = ctx->alloc_shared(T * top_k * ff_exp * 4, true);
@@ -287,7 +311,12 @@ int main() {
             k_matmul(*ctx, scratch, GGMLType::F32, {mixed.get(), 0}, {w_sinp.get(), 0}, {ssc.get(), 0}, T, 1, E);
             ctx->memory_barrier();
 
-            k_moe_router_topk(*ctx, {rlog.get(), 0}, {eids.get(), 0}, {ewts.get(), 0}, n_exp, top_k, T);
+            const bool grouped_prefill = !concurrent;
+            if (grouped_prefill) {
+                k_moe_build_expert_groups(*ctx, {eids.get(), 0}, {moe_meta.get(), 0}, n_exp, top_k, T);
+            } else {
+                k_moe_router_topk(*ctx, {rlog.get(), 0}, {eids.get(), 0}, {ewts.get(), 0}, n_exp, top_k, T);
+            }
             if (concurrent) {
                 k_matmul(*ctx, scratch, GGMLType::Q8_0, {sact.get(), 0}, {w_sdn.get(), 0}, {sout.get(), 0}, T, E, ff_sh);
             } else {
@@ -295,15 +324,30 @@ int main() {
             }
             ctx->memory_barrier();
 
-            k_moe_gate_up_swiglu(*ctx, GGMLType::IQ2_XXS, {mixed.get(), 0}, {w_egate.get(), 0}, {w_eup.get(), 0},
-                                 {eids.get(), 0}, {mact.get(), 0}, T, ff_exp, E, top_k, stride_gu);
+            if (grouped_prefill) {
+                k_moe_gate_up_swiglu_grouped_x(*ctx, GGMLType::IQ2_XXS, {mixed.get(), 0},
+                                               {w_egate.get(), 0}, {w_eup.get(), 0}, {moe_meta.get(), 0},
+                                               {mact.get(), 0}, T, ff_exp, E, top_k, n_exp, stride_gu);
+            } else {
+                k_moe_gate_up_swiglu(*ctx, GGMLType::IQ2_XXS, {mixed.get(), 0}, {w_egate.get(), 0}, {w_eup.get(), 0},
+                                     {eids.get(), 0}, {mact.get(), 0}, T, ff_exp, E, top_k, stride_gu);
+            }
             if (!concurrent) {
                 k_matmul(*ctx, scratch, GGMLType::Q8_0, {sact.get(), 0}, {w_sdn.get(), 0}, {sout.get(), 0}, T, E, ff_sh);
             }
             ctx->memory_barrier();
 
-            k_moe_down_weighted(*ctx, GGMLType::IQ3_S, {mact.get(), 0}, {w_edn.get(), 0}, {eids.get(), 0}, {ewts.get(), 0},
-                                {bout.get(), 0}, T, E, ff_exp, top_k, stride_dn);
+            if (grouped_prefill) {
+                k_moe_down_slots_grouped_x(*ctx, GGMLType::IQ3_S, {mact.get(), 0}, {w_edn.get(), 0},
+                                           {moe_meta.get(), 0}, {moe_slots.get(), 0},
+                                           T, E, ff_exp, top_k, stride_dn);
+                ctx->memory_barrier();
+                k_moe_slots_reduce_weighted(*ctx, {moe_slots.get(), 0}, {ewts.get(), 0},
+                                            {bout.get(), 0}, E, top_k, T);
+            } else {
+                k_moe_down_weighted(*ctx, GGMLType::IQ3_S, {mact.get(), 0}, {w_edn.get(), 0}, {eids.get(), 0}, {ewts.get(), 0},
+                                    {bout.get(), 0}, T, E, ff_exp, top_k, stride_dn);
+            }
             ctx->memory_barrier();
 
             MetalBufferView sh_o{sout.get(), 0}, sh_s{ssc.get(), 0};

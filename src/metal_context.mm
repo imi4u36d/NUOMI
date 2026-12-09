@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <mach-o/dyld.h>
 #include <sstream>
 #include <stdexcept>
@@ -78,6 +79,24 @@ std::string preprocess_metal_includes(const fs::path& file_path,
     return out.str();
 }
 
+// Process-wide Metal backend. Multiple MetalContexts (one per inference slot)
+// share the device, runtime-compiled shader libraries and pipeline states, so
+// starting N slots does not recompile every shader N times. Each context keeps
+// its own command queue, event and encoder state.
+struct SharedGpu {
+    std::mutex mu;
+    void* device = nullptr;                                  // retained id<MTLDevice>
+    std::vector<void*> libraries;                            // retained id<MTLLibrary>
+    std::unordered_map<std::string, void*> pipelines;        // retained id<MTLComputePipelineState>
+    std::string shader_dir;
+};
+
+SharedGpu& shared_gpu() {
+    // Intentionally leaked: lazily created once per process and needed until exit.
+    static SharedGpu* g = new SharedGpu();
+    return *g;
+}
+
 } // namespace
 
 struct MetalContext::Impl {
@@ -127,8 +146,6 @@ struct MetalContext::Impl {
         while (!pending_cmds.empty()) waitOne();
     }
     id<MTLCommandQueue> queue = nil;
-    std::vector<id<MTLLibrary>> libraries;
-    std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
 
     id<MTLCommandBuffer> newCmdBuffer() { return [queue commandBuffer]; }
 
@@ -158,8 +175,6 @@ MetalContext::~MetalContext() {
             }
             impl_->pending_cmds.clear();
             impl_->event = nil;
-            impl_->pipelines.clear();
-            impl_->libraries.clear();
             impl_->last_pso = nil;
             impl_->active_enc = nil;
             impl_->active_cmd = nil;
@@ -171,10 +186,46 @@ MetalContext::~MetalContext() {
 
 std::unique_ptr<MetalContext> MetalContext::create(const std::string& shader_dir) {
     @autoreleasepool {
-        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        if (!dev) {
-            throw std::runtime_error("MTLCreateSystemDefaultDevice() returned nil (no Metal GPU accessible)");
+        const std::string sdir_str = find_shader_dir(shader_dir);
+        SharedGpu& g = shared_gpu();
+        id<MTLDevice> dev = nil;
+        {
+            std::lock_guard<std::mutex> lk(g.mu);
+            if (!g.device) {
+                dev = MTLCreateSystemDefaultDevice();
+                if (!dev) {
+                    throw std::runtime_error("MTLCreateSystemDefaultDevice() returned nil (no Metal GPU accessible)");
+                }
+                g.device = (void*)CFBridgingRetain(dev);
+                g.shader_dir = sdir_str;
+
+                fs::path sdir(sdir_str);
+                MTLCompileOptions* opts = [MTLCompileOptions new];
+                opts.languageVersion = MTLLanguageVersion4_0;
+                opts.mathMode = MTLMathModeFast;
+
+                const std::vector<std::string> shader_files = {
+                    "nuomi_quant_gemv.metal",
+                    "nuomi_mpp_gemm.metal",
+                    "nuomi_qwen4_ops.metal"
+                };
+                for (const auto& fname : shader_files) {
+                    std::unordered_set<std::string> inc_once;
+                    std::string src = preprocess_metal_includes(sdir / fname, sdir, inc_once);
+                    NSString* nsrc = [NSString stringWithUTF8String:src.c_str()];
+                    NSError* err = nil;
+                    id<MTLLibrary> lib = [dev newLibraryWithSource:nsrc options:opts error:&err];
+                    if (!lib) {
+                        std::string msg = err ? err.localizedDescription.UTF8String : "unknown Metal compile error";
+                        throw std::runtime_error("Metal 4 compile failed for " + fname + ": " + msg);
+                    }
+                    g.libraries.push_back((void*)CFBridgingRetain(lib));
+                }
+            } else {
+                dev = (__bridge id<MTLDevice>)g.device;
+            }
         }
+
         auto ctx = std::unique_ptr<MetalContext>(new MetalContext());
         ctx->impl_->device = dev;
         ctx->impl_->queue = [dev newCommandQueue];
@@ -190,32 +241,7 @@ std::unique_ptr<MetalContext> MetalContext::create(const std::string& shader_dir
         ctx->info_.has_unified_memory = dev.hasUnifiedMemory;
         ctx->info_.supports_apple9 = [dev supportsFamily:MTLGPUFamilyApple9];
         ctx->info_.supports_metal4 = true;
-
-        ctx->shader_dir_ = find_shader_dir(shader_dir);
-        fs::path sdir(ctx->shader_dir_);
-
-        MTLCompileOptions* opts = [MTLCompileOptions new];
-        opts.languageVersion = MTLLanguageVersion4_0;
-        opts.mathMode = MTLMathModeFast;
-
-        const std::vector<std::string> shader_files = {
-            "nuomi_quant_gemv.metal",
-            "nuomi_mpp_gemm.metal",
-            "nuomi_qwen4_ops.metal"
-        };
-
-        for (const auto& fname : shader_files) {
-            std::unordered_set<std::string> inc_once;
-            std::string src = preprocess_metal_includes(sdir / fname, sdir, inc_once);
-            NSString* nsrc = [NSString stringWithUTF8String:src.c_str()];
-            NSError* err = nil;
-            id<MTLLibrary> lib = [dev newLibraryWithSource:nsrc options:opts error:&err];
-            if (!lib) {
-                std::string msg = err ? err.localizedDescription.UTF8String : "unknown Metal compile error";
-                throw std::runtime_error("Metal 4 compile failed for " + fname + ": " + msg);
-            }
-            ctx->impl_->libraries.push_back(lib);
-        }
+        ctx->shader_dir_ = sdir_str;
 
         return ctx;
     }
@@ -280,34 +306,39 @@ void MetalContext::free_buffer(MetalBuffer& buf) {
 }
 
 void* MetalContext::get_pipeline(const std::string& kernel_name) {
-    auto it = impl_->pipelines.find(kernel_name);
-    if (it != impl_->pipelines.end()) {
-        return (__bridge void*)it->second;
+    SharedGpu& g = shared_gpu();
+    std::lock_guard<std::mutex> lk(g.mu);
+    auto it = g.pipelines.find(kernel_name);
+    if (it != g.pipelines.end()) {
+        return it->second;
     }
     @autoreleasepool {
         NSString* kname = [NSString stringWithUTF8String:kernel_name.c_str()];
         id<MTLFunction> fn = nil;
-        for (id<MTLLibrary> lib : impl_->libraries) {
+        for (void* lp : g.libraries) {
+            id<MTLLibrary> lib = (__bridge id<MTLLibrary>)lp;
             fn = [lib newFunctionWithName:kname];
             if (fn) break;
         }
         if (!fn) {
             throw std::runtime_error("Metal kernel not found: " + kernel_name);
         }
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)g.device;
         MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
         desc.computeFunction = fn;
         desc.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
         NSError* err = nil;
-        id<MTLComputePipelineState> pso = [impl_->device newComputePipelineStateWithDescriptor:desc
-                                                                                       options:MTLPipelineOptionNone
-                                                                                    reflection:nil
-                                                                                         error:&err];
+        id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithDescriptor:desc
+                                                                             options:MTLPipelineOptionNone
+                                                                          reflection:nil
+                                                                               error:&err];
         if (!pso) {
             std::string msg = err ? err.localizedDescription.UTF8String : "unknown PSO error";
             throw std::runtime_error("Failed to create pipeline for " + kernel_name + ": " + msg);
         }
-        impl_->pipelines.emplace(kernel_name, pso);
-        return (__bridge void*)pso;
+        void* ret = (void*)CFBridgingRetain(pso);
+        g.pipelines.emplace(kernel_name, ret);
+        return ret;
     }
 }
 

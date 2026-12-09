@@ -68,3 +68,12 @@ target_link_libraries(bench_m5 PRIVATE nuomi_core)
 
 add_executable(bench_focus tests/bench_focus.cpp)
 target_link_libraries(bench_focus PRIVATE nuomi_core)
+
+add_executable(test_batch_decode tests/test_batch_decode.cpp)
+target_link_libraries(test_batch_decode PRIVATE nuomi_core)
+
+add_executable(bench_batch_decode tests/bench_batch_decode.cpp)
+target_link_libraries(bench_batch_decode PRIVATE nuomi_core)
+
+add_executable(test_kmatmul_multi tests/test_kmatmul_multi.cpp)
+target_link_libraries(test_kmatmul_multi PRIVATE nuomi_core)

@@ -96,6 +96,29 @@ void k_moe_down_grouped(MetalContext& ctx, GGMLType t,
                         uint32_t M, uint32_t N, uint32_t K, uint32_t top_k,
                         uint32_t expert_stride_bytes);
 
+// Large-T (prefill) expert-major MoE. Builds an expert -> (token, slot) list on GPU,
+// then reuses each expert weight block across all tokens that selected it.
+void k_moe_build_expert_groups(MetalContext& ctx, const MetalBufferView& exp_ids,
+                               const MetalBufferView& meta,
+                               uint32_t n_expert, uint32_t top_k, uint32_t n_tokens);
+void k_moe_gate_up_swiglu_grouped_x(MetalContext& ctx, GGMLType t,
+                                    const MetalBufferView& X, const MetalBufferView& W_gate,
+                                    const MetalBufferView& W_up, const MetalBufferView& meta,
+                                    const MetalBufferView& Y_act,
+                                    uint32_t M, uint32_t N, uint32_t K, uint32_t top_k,
+                                    uint32_t n_expert, uint32_t expert_stride_bytes);
+// Writes per-slot down projections to slots[(token*top_k + slot), N]; reduce with
+// k_moe_slots_reduce_weighted to produce Y[token, N].
+void k_moe_down_slots_grouped_x(MetalContext& ctx, GGMLType t,
+                                const MetalBufferView& X, const MetalBufferView& W_down,
+                                const MetalBufferView& meta, const MetalBufferView& slots,
+                                uint32_t M, uint32_t N, uint32_t K, uint32_t top_k,
+                                uint32_t expert_stride_bytes);
+void k_moe_slots_reduce_weighted(MetalContext& ctx,
+                                 const MetalBufferView& slots, const MetalBufferView& exp_weights,
+                                 const MetalBufferView& Y,
+                                 uint32_t n_embd, uint32_t top_k, uint32_t n_tokens);
+
 // Embedding gather
 void k_gather_embd(MetalContext& ctx, GGMLType t,
                    const MetalBufferView& table, const MetalBufferView& ids_i32,
@@ -212,6 +235,65 @@ void k_qsa_flash_attn_gate(MetalContext& ctx, const MetalBufferView& q, const Me
                            uint32_t head_dim, uint32_t n_head, uint32_t n_head_kv,
                            uint32_t n_tokens, uint32_t kv_start, uint32_t n_kv,
                            uint32_t n_sel_max, bool use_sparse, float kq_scale);
+
+// ---- Batched-decode (multi-slot) variants ----
+// Token t belongs to slot slot_ids[t] and is appended at position kv_starts[t];
+// per-slot state buffers use a uniform element stride (slot * stride).
+void k_ple_dilated_conv1d_silu_add_slots(MetalContext& ctx, const MetalBufferView& normalized, const MetalBufferView& gated,
+                                         const MetalBufferView& w, const MetalBufferView& conv_hist, const MetalBufferView& hidden,
+                                         const MetalBufferView& slot_ids,
+                                         uint32_t n_embd, uint32_t hc, uint32_t n_tokens,
+                                         uint32_t kern, uint32_t dil, bool w_is_bf16, uint32_t hist_slot_stride);
+
+void k_gdn_conv1d_silu_l2norm_fused_slots(MetalContext& ctx, const MetalBufferView& qkv_in, const MetalBufferView& conv_w,
+                                          const MetalBufferView& conv_state, const MetalBufferView& q_out,
+                                          const MetalBufferView& k_out, const MetalBufferView& v_out,
+                                          const MetalBufferView& slot_ids,
+                                          uint32_t conv_dim, uint32_t n_tokens, uint32_t d_conv,
+                                          uint32_t head_k_dim, uint32_t num_k_heads, uint32_t head_v_dim, uint32_t num_v_heads,
+                                          float eps, uint32_t qkv_stride, uint32_t state_slot_stride);
+
+void k_gdn_recurrent_step_fused_slots(MetalContext& ctx, const MetalBufferView& q, const MetalBufferView& k,
+                                      const MetalBufferView& v, const MetalBufferView& ba,
+                                      const MetalBufferView& dt_bias, const MetalBufferView& ssm_a,
+                                      const MetalBufferView& ssm_norm, const MetalBufferView& z,
+                                      const MetalBufferView& state, const MetalBufferView& out_norm,
+                                      const MetalBufferView& slot_ids,
+                                      uint32_t S_v, uint32_t H_k, uint32_t H_v, uint32_t n_tokens, float eps,
+                                      uint32_t z_stride, uint32_t z_offset, uint32_t state_slot_stride);
+
+void k_qsa_prepare_qkv_rope_slots(MetalContext& ctx, const MetalBufferView& q_full, const MetalBufferView& k_raw,
+                                  const MetalBufferView& v_raw, const MetalBufferView& q_norm_w, const MetalBufferView& k_norm_w,
+                                  const MetalBufferView& pos4d, const MetalBufferView& q_out, const MetalBufferView& gate_out,
+                                  const MetalBufferView& kv_k_cache, const MetalBufferView& kv_v_cache,
+                                  const MetalBufferView& slot_ids, const MetalBufferView& kv_starts,
+                                  uint32_t n_embd_head, uint32_t n_head, uint32_t n_head_kv,
+                                  uint32_t n_tokens, uint32_t max_ctx,
+                                  uint32_t rope_dim, uint32_t sec0, uint32_t sec1, uint32_t sec2,
+                                  float freq_base, float eps, uint32_t kv_slot_stride);
+
+void k_qsa_indexer_and_select_slots(MetalContext& ctx, const MetalBufferView& idx_k_raw_in, const MetalBufferView& idx_q_in,
+                                    const MetalBufferView& idx_q_norm_w, const MetalBufferView& idx_k_norm_w,
+                                    const MetalBufferView& pos4d, const MetalBufferView& idx_k_raw_cache,
+                                    const MetalBufferView& idx_pos_cache, const MetalBufferView& idx_k_pool_cache,
+                                    const MetalBufferView& q_idx_scratch, const MetalBufferView& scores_scratch,
+                                    const MetalBufferView& sel_cells, const MetalBufferView& sel_cnt,
+                                    const MetalBufferView& slot_ids, const MetalBufferView& kv_starts,
+                                    uint32_t idx_dim, uint32_t n_idx_heads, uint32_t n_tokens,
+                                    uint32_t kpool, uint32_t top_k, uint32_t n_sel_max,
+                                    uint32_t rope_dim, uint32_t sec0, uint32_t sec1, uint32_t sec2,
+                                    float freq_base, float eps, bool any_sparse,
+                                    uint32_t max_pool_work, uint32_t max_n_pool,
+                                    uint32_t raw_slot_stride, uint32_t pos_slot_stride, uint32_t pool_slot_stride,
+                                    uint32_t score_stride);
+
+void k_qsa_flash_attn_gate_slots(MetalContext& ctx, const MetalBufferView& q, const MetalBufferView& gate,
+                                 const MetalBufferView& kv_k, const MetalBufferView& kv_v,
+                                 const MetalBufferView& sel_cells, const MetalBufferView& sel_cnt,
+                                 const MetalBufferView& out, const MetalBufferView& slot_ids, const MetalBufferView& kv_starts,
+                                 uint32_t head_dim, uint32_t n_head, uint32_t n_head_kv,
+                                 uint32_t n_tokens, uint32_t n_sel_max, uint32_t sparse_min,
+                                 float kq_scale, uint32_t kv_slot_stride, bool use_4sg);
 
 // MoE Router
 void k_moe_router_topk(MetalContext& ctx, const MetalBufferView& logits,

@@ -144,7 +144,8 @@ public:
     static std::unique_ptr<Qwen4ExpModel> load(MetalContext& ctx,
                                                const std::string& model_path,
                                                const std::string& ple_path = "",
-                                               uint32_t max_ctx = 4096);
+                                               uint32_t max_ctx = 4096,
+                                               uint32_t seq_slots = 1);
 
     const Qwen4HParams& hparams() const { return hp_; }
     const GGUFModelFiles& files() const { return *files_; }
@@ -161,6 +162,28 @@ public:
                      bool all_logits = false,
                      const float* embd_override = nullptr,
                      const std::vector<int32_t>* pos4d_override = nullptr);
+
+    // Best-effort readahead of mmap'd model weights (skips huge random-access PLE tables).
+    // Call from a background thread after load to hide the first-prefill page-in cost.
+    void prefetch_weights();
+
+    // Prefill one sequence directly into cache slot `slot` (chunkable; causal KV append).
+    void prefill_slot(const std::vector<int32_t>& tokens, uint32_t slot);
+
+    // Per-row argmax ids produced by the last forward_gpu_batch_decode(compute_argmax=true).
+    const int32_t* batch_argmax_ids() const {
+        return static_cast<const int32_t*>(buf_argmax_out_->cpu_ptr);
+    }
+
+    // Batched decode: tokens[i] is the next token for sequence slot slots[i]
+    // (one token per slot, <= cache().n_slots()). Weight-heavy projections run as
+    // one T<=8 matmul; QSA/GDN/PLE state updates run per slot with T=1 on that
+    // slot's cache slice. No MTP / no verify checkpoints.
+    // out_logits: [T, n_vocab] when requested.
+    void forward_gpu_batch_decode(const std::vector<int32_t>& tokens,
+                                  const std::vector<uint32_t>& slots,
+                                  std::vector<float>* out_logits,
+                                  bool compute_argmax = false);
 
     // GPU forward pass for MTP block (blk.40) using trunk's h_nextn
     void forward_mtp_gpu(int32_t token,
@@ -205,6 +228,8 @@ public:
     // Compute PLE row indices for a batch of tokens given current cache history
     std::vector<int32_t> compute_ple_rows(const std::vector<int32_t>& tokens,
                                           uint32_t seq_len_before) const;
+    std::vector<int32_t> compute_ple_rows_batch(const std::vector<int32_t>& tokens,
+                                                const std::vector<uint32_t>& slots) const;
 
 private:
     void parse_hparams();
@@ -235,13 +260,15 @@ private:
                           const float* embd_override = nullptr,
                           const std::vector<int32_t>* pos4d_override = nullptr,
                           bool save_checkpoints = false,
-                          bool compute_argmax = false);
+                          bool compute_argmax = false,
+                          uint32_t slot = 0);
+    std::vector<int32_t> compute_ple_rows_slot(const std::vector<int32_t>& tokens, uint32_t slot) const;
     const float* logits_ptr() const { return static_cast<const float*>(buf_logits_->cpu_ptr); }
     const int32_t* argmax_id_ptr() const { return static_cast<const int32_t*>(buf_argmax_out_->cpu_ptr); }
     const float* h_nextn_ptr() const { return static_cast<const float*>(buf_res_hc_->cpu_ptr); }
 
     MetalContext* ctx_ = nullptr;
-    std::unique_ptr<GGUFModelFiles> files_;
+    std::shared_ptr<GGUFModelFiles> files_;
     std::vector<std::shared_ptr<MetalBuffer>> file_buffers_;
     Qwen4HParams hp_;
 
@@ -260,6 +287,7 @@ private:
     uint32_t alloc_logits_tokens_ = 0;
     uint32_t alloc_argmax_rows_ = 0;
     std::shared_ptr<MetalBuffer> buf_ids_, buf_pos4d_, buf_ple_rows_, buf_ple_emb_, buf_ple_key_, buf_ple_val_;
+    std::shared_ptr<MetalBuffer> buf_slot_ids_, buf_kv_starts_;
     std::shared_ptr<MetalBuffer> buf_ple_norm_k_, buf_ple_norm_q_, buf_ple_gated_, buf_ple_conv_in_;
     std::shared_ptr<MetalBuffer> buf_embd_, buf_res_hc_, buf_xn_, buf_lo_inj_, buf_lo_, buf_gate_, buf_inject_;
     std::shared_ptr<MetalBuffer> buf_mixed_, buf_block_out_;
@@ -271,6 +299,7 @@ private:
     std::shared_ptr<MetalBuffer> buf_idx_q_raw_, buf_idx_k_raw_, buf_idx_q_prep_, buf_idx_scores_, buf_sel_cells_, buf_sel_cnt_;
     // MoE scratch
     std::shared_ptr<MetalBuffer> buf_router_logits_, buf_exp_ids_, buf_exp_weights_, buf_moe_uniq_;
+    std::shared_ptr<MetalBuffer> buf_moe_slots_;
     std::shared_ptr<MetalBuffer> buf_moe_gate_, buf_moe_up_, buf_moe_act_, buf_moe_gate_up_;
     std::shared_ptr<MetalBuffer> buf_sh_gate_, buf_sh_up_, buf_sh_act_, buf_sh_out_, buf_sh_scalar_;
     // Output & MTP scratch
