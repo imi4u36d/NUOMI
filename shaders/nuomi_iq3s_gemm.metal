@@ -711,6 +711,28 @@ kernel void probe_mm8(    // M=8, K=16, N=32, one simdgroup
     for (ushort e = 0; e < sums.get_capacity(); ++e) out[lane * 64u + e] = float(sums[e]);
 }
 
+kernel void probe_mm16n(  // M=16, N=16, K=16, one simdgroup (16-column tile)
+    device const half* A [[buffer(0)]],
+    device float*      out [[buffer(1)]],
+    constant ProbeParams& p [[buffer(2)]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    constexpr auto desc = matmul2d_descriptor(16, 16, 16, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto right = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto a = tensor(const_cast<device half*>(A), extents<int, 16, 16>(), array<int, 2>{1, int(p.K)});
+    auto sums = op.template get_destination_cooperative_tensor<decltype(a), decltype(right), float>();
+    const uint capR = right.get_capacity();
+    #pragma unroll
+    for (ushort e = 0; e < capR; ++e) right[e] = half(1.0f + float(lane * capR + e));
+    #pragma unroll
+    for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
+    op.run(a, right, sums);
+    #pragma unroll
+    for (ushort e = 0; e < sums.get_capacity(); ++e) out[lane * 64u + e] = float(sums[e]);
+}
+
 struct TileReduceParams {
     uint32_t M, N, sp;
 };

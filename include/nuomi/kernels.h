@@ -76,9 +76,9 @@ void k_cast_x_f32_to_f16_pad16(MetalContext& ctx, const MetalBufferView& X_f32,
 
 // Layout probe for the tile's cooperative tensors: one matmul2d run with a
 // unique-integer right fragment and a one-hot A. Writes the raw destination
-// words at out[lane * 64 + element]. m8 selects the M=8/K=16 descriptor, else
-// M=16/K=32. A_f16 is [16, K] f16, out_f32 holds 32 * 64 floats.
-void k_probe_mm(MetalContext& ctx, bool m8, const MetalBufferView& A_f16,
+// words at out[lane * 64 + element]. mode 0 = M=16/N=32/K=32, 1 = M=8/N=32/K=16,
+// 2 = M=16/N=16/K=16. A_f16 is [16, K] f16, out_f32 holds 32 * 64 floats.
+void k_probe_mm(MetalContext& ctx, int mode, const MetalBufferView& A_f16,
                 const MetalBufferView& out_f32, uint32_t K);
 
 // Cast + tile in one call: Y[M, N] = X[M, K] @ W[N, K]^T for Q6_K / Q5_K /

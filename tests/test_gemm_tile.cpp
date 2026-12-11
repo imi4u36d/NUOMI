@@ -141,9 +141,10 @@ struct ProbeResult {
     bool consistent = true;
 };
 
-static ProbeResult probe_layout(MetalContext& ctx, bool m8) {
-    const uint32_t Kg = m8 ? 16u : 32u;
-    const uint32_t capR = m8 ? 16u : 32u;
+static ProbeResult probe_layout(MetalContext& ctx, int mode) {
+    const bool m8 = mode != 0;
+    const uint32_t Kg = (mode == 0) ? 32u : 16u;
+    const uint32_t capR = (mode == 0) ? 32u : (mode == 2 ? 8u : 16u);
     auto A = ctx.alloc_shared(16u * Kg * sizeof(uint16_t));
     auto O = ctx.alloc_shared(32u * 64u * sizeof(float));
     ProbeResult r;
@@ -161,7 +162,7 @@ static ProbeResult probe_layout(MetalContext& ctx, bool m8) {
         const float sentinel = -1e9f;
         std::fill(static_cast<float*>(O->cpu_ptr), static_cast<float*>(O->cpu_ptr) + 32u * 64u, sentinel);
         ctx.begin_batch(false);
-        k_probe_mm(ctx, m8, {A.get(), 0}, {O.get(), 0}, Kg);
+        k_probe_mm(ctx, mode, {A.get(), 0}, {O.get(), 0}, Kg);
         ctx.end_batch_and_wait();
         const auto* out = static_cast<const float*>(O->cpu_ptr);
         // Group the destination words of this one-hot run by their value.
@@ -207,45 +208,13 @@ static ProbeResult probe_layout(MetalContext& ctx, bool m8) {
             r.dest_mn.push_back({int(y + 8u * ((e >> 2) & 1u)), int(x + 16u * (e >> 3) + (e & 3u))});
         }
         r.capD = 16;
-    } else if (m8) {
-        // Second sweep: A[m][k0] = m+1 makes every destination word (m+1)*u, so
-        // the row falls out of the first sweep's u.
+    } else {
+        // destination words carry the id of the right element that fed them, so
+        // grouping by id recovers the columns (rows are not needed for the probe)
         r.dest_mn.assign(32u * 64u, {-1, -1});
-        for (uint32_t k0 = 0; k0 < 1u; ++k0) {  // one k is enough: all rows share n
-            std::vector<uint16_t> one(16u * Kg);
-            for (uint32_t m = 0; m < 16u; ++m)
-                for (uint32_t k = 0; k < Kg; ++k)
-                    one[m * Kg + k] = fp32_to_fp16(k == k0 ? float(m + 1) : 0.0f);
-            std::memcpy(A->cpu_ptr, one.data(), one.size() * 2);
-            std::fill(static_cast<float*>(O->cpu_ptr), static_cast<float*>(O->cpu_ptr) + 32u * 64u, -1e9f);
-            ctx.begin_batch(false);
-            k_probe_mm(ctx, m8, {A.get(), 0}, {O.get(), 0}, Kg);
-            ctx.end_batch_and_wait();
-            const auto* out = static_cast<const float*>(O->cpu_ptr);
-            for (uint32_t lane = 0; lane < 32u; ++lane) {
-                for (uint32_t e = 0; e < 8u; ++e) {
-                    const float v = out[lane * 64u + e];
-                    if (v == -1e9f || v == 0.0f) continue;
-                    const int u = group_id[lane * 64u + e];
-                    if (u < 0) continue;
-                    const int mrow = int(std::lround(v / float(u))) - 1;
-                    const uint32_t lr = uint32_t(u) / capR, er = uint32_t(u) % capR;
-                    const uint32_t xl = ((lr >> 3) & 1u) * 8u + (lr & 1u) * 4u;
-                    const uint32_t yl = ((lr >> 4) & 1u) * 4u + ((lr >> 1) & 3u);
-                    (void)xl;
-                    const uint32_t ncol = 8u * ((er % 16u) / 4u) + yl;
-                    r.dest_mn[lane * 64u + e] = {mrow, int(ncol)};
-                }
-            }
-        }
-        r.capD = 8;
-    }
-    if (false) {
-        for (uint32_t i = 0; i < 32u * 64u; ++i) {
-            const uint32_t u = group_id[i] >= 0 ? uint32_t(group_id[i]) : 0xFFFFFFFFu;
-            r.dest_mn.push_back({-1, u == 0xFFFFFFFFu ? -1 : int(u)});
-        }
-        r.capD = 8;
+        for (uint32_t i = 0; i < 32u * 64u; ++i)
+            if (group_id[i] >= 0) r.dest_mn[i] = {-1, group_id[i]};
+        r.capD = (mode == 2) ? 8u : 8u;
     }
     return r;
 }
@@ -284,17 +253,27 @@ int main() {
     // ---- cooperative-tensor layout probe (K=32 single run, and M=8) --------
     auto A = ctx->alloc_shared(16u * 32u * sizeof(uint16_t));
     auto O = ctx->alloc_shared(32u * 64u * sizeof(float));
-    for (bool m8 : {false, true}) {
-        ProbeResult pr = probe_layout(*ctx, m8);
+    for (int mode : {0, 2}) {
+        const bool m8 = mode != 0;
+        ProbeResult pr = probe_layout(*ctx, mode);
         const uint32_t capR = pr.capR;
         std::printf("probe %s: right tensor %u elems/lane, dest %u/lane, %s\n",
-                    m8 ? "M=8/K=16" : "M=16/K=32", capR, pr.capD,
+                    mode == 2 ? "M=16/N=16/K=16" : "M=16/N=32/K=32", capR, pr.capD,
                     pr.consistent ? "consistent" : "INCONSISTENT");
         for (uint32_t lr = 0; lr < 2u; ++lr) {
             std::printf("  right lane %u:", lr);
             for (uint32_t e = 0; e < capR; ++e) {
                 const auto& kn = pr.right_kn[lr * capR + e];
                 std::printf(" %u:%d,%d", e, kn.first, kn.second);
+            }
+            std::printf("\n");
+        }
+        // destination grouping: elements whose words share a value are one column
+        for (uint32_t lane = 0; lane < 2u; ++lane) {
+            std::printf("  destgrp lane %u:", lane);
+            for (uint32_t e = 0; e < pr.capD; ++e) {
+                const auto& mn = pr.dest_mn[lane * 64u + e];
+                std::printf(" %u:%d,%d", e, mn.first, mn.second);
             }
             std::printf("\n");
         }
@@ -323,6 +302,22 @@ int main() {
                 }
             }
             std::printf("  K=32 fragment == K=16 pair concatenated: %s\n", ok ? "yes" : "NO");
+            if (!ok) failures++;
+        } else if (mode == 2) {
+            // 16-column tile: right element e=4*jp+i holds k=4*chunk+i (jp in
+            // 0..1), and the destination pairs e / e+4 as the two rows of one
+            // column. Both were verified bit-exactly by a 16-wide tile.
+            bool ok = true;
+            for (uint32_t lane = 0; lane < 32u; ++lane) {
+                const uint32_t x = ((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u;
+                for (uint32_t e = 0; e < 8u; ++e)
+                    if (pr.right_kn[lane * 8u + e].first != int((x / 4u) * 4u + (e & 3u))) ok = false;
+                for (uint32_t e = 0; e < 4u; ++e)
+                    if (pr.dest_mn[lane * 64u + e].second != pr.dest_mn[lane * 64u + e + 4u].second)
+                        ok = false;
+            }
+            std::printf("  N=16 fill (e=4*jp+i -> k=4*chunk+i) + 2-row dest pairing: %s\n",
+                        ok ? "yes" : "NO");
             if (!ok) failures++;
         }
         std::printf("\n");

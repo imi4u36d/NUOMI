@@ -128,6 +128,7 @@ struct PSOCache {
     void* gemm_tile_reduce = nullptr;
     void* probe_mm32 = nullptr;
     void* probe_mm8 = nullptr;
+    void* probe_mm16n = nullptr;
     void* cast_x_f32_to_f16_pad16 = nullptr;
     void* mpp_gemm_nt_m16 = nullptr;
     void* mpp_gemm_nn = nullptr;
@@ -297,11 +298,11 @@ void gemm_tile_dispatch(MetalContext& ctx, void*& slot, const char* name,
                         const MetalBufferView& A_f16, const MetalBufferView& W,
                         const MetalBufferView& C_f32, uint32_t M, uint32_t N, uint32_t K,
                         uint32_t sp, uint32_t g0, uint32_t ng, uint32_t cstride,
-                        uint32_t threads = 256u) {
+                        uint32_t colw = 32u, uint32_t threads = 256u) {
     void* pso = pso_fixed(ctx, slot, name);
     GemmTileParams p{M, N, K, g0, ng, cstride};
     MetalBufferView bufs[3] = {A_f16, W, C_f32};
-    ctx.dispatch_grid_pso(pso, (N + 31u) / 32u, sp, 1, threads, 1, 1, bufs, 3, &p, sizeof(p), 3);
+    ctx.dispatch_grid_pso(pso, (N + colw - 1u) / colw, sp, 1, threads, 1, 1, bufs, 3, &p, sizeof(p), 3);
 }
 
 void gemm_tile_reduce_dispatch(MetalContext& ctx, const MetalBufferView& P,
@@ -383,11 +384,12 @@ void k_cast_x_f32_to_f16_pad16(MetalContext& ctx, const MetalBufferView& X_f32,
     ctx.dispatch_grid_pso(pso, (K + 255u) / 256u, 16, 1, 256, 1, 1, bufs, 2, &p, sizeof(p), 2);
 }
 
-void k_probe_mm(MetalContext& ctx, bool m8, const MetalBufferView& A_f16,
+void k_probe_mm(MetalContext& ctx, int mode, const MetalBufferView& A_f16,
                 const MetalBufferView& out_f32, uint32_t K) {
     auto& c = get_pso_cache(ctx);
-    void* pso = m8 ? pso_fixed(ctx, c.probe_mm8, "probe_mm8")
-                   : pso_fixed(ctx, c.probe_mm32, "probe_mm32");
+    void* pso = mode == 1 ? pso_fixed(ctx, c.probe_mm8, "probe_mm8")
+               : mode == 2 ? pso_fixed(ctx, c.probe_mm16n, "probe_mm16n")
+                           : pso_fixed(ctx, c.probe_mm32, "probe_mm32");
     ProbeParams p{K};
     MetalBufferView bufs[2] = {A_f16, out_f32};
     ctx.dispatch_grid_pso(pso, 1, 1, 1, 32, 1, 1, bufs, 2, &p, sizeof(p), 2);
