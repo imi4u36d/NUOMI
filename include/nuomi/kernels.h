@@ -70,6 +70,20 @@ void k_gemm_tile_q5k(MetalContext& ctx, const MetalBufferView& A_f16,
                      const MetalBufferView& W, const MetalBufferView& C_f32,
                      uint32_t M, uint32_t N, uint32_t K);    // W = block_q5_K rows
 
+// Persistent Q4_K tile (gemm_persist_q4k): the same 32-column matmul2d
+// decomposition and Q4_K decode as k_gemm_tile_q4k, but each tile's weights are
+// staged into 18432 B of threadgroup memory as contiguous 576-byte row segments
+// and a fixed grid of n_tgs threadgroups loops over column tiles (from a device
+// counter when use_counter, else by tgid stride) instead of one threadgroup per
+// tile. Replaces the scattered 4-byte-per-lane weight fetch with fully
+// coalesced 16-byte loads. Returns the grid size used. n_tgs == 0 means one
+// threadgroup per tile. Preconditions: K % 1024 == 0, M <= 16.
+// See tests/test_persistent_gemm.cpp for the measured comparison.
+uint32_t k_gemm_persist_q4k(MetalContext& ctx, const MetalBufferView& A_f16,
+                            const MetalBufferView& W, const MetalBufferView& C_f32,
+                            uint32_t M, uint32_t N, uint32_t K,
+                            uint32_t n_tgs = 0, bool use_counter = true);
+
 // X[M, K] f32 -> A[16, K] f16 with rows >= M zeroed, the A operand of the tiles.
 void k_cast_x_f32_to_f16_pad16(MetalContext& ctx, const MetalBufferView& X_f32,
                                const MetalBufferView& A_f16, uint32_t M, uint32_t K);

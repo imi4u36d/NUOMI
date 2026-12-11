@@ -556,6 +556,204 @@ kernel void gemm_tile_q4k(
                     (p.cstride != 0u) ? uint(tgid.y) : 0u);
 }
 
+// ---- persistent Q4_K tile (prototype; not the default path) --------------
+// Same 32-column matmul2d(16, 32, 16) decomposition and the same per-lane Q4_K
+// decode as gemm_tile_q4k, but two changes to how the weights are fetched.
+//
+// 1. Stage. gemm_tile_q4k reads W straight through the matmul2d lane map: for
+//    one 32-value group a lane touches 4 bytes of the 16-byte block header and
+//    8 bytes of a nibble plane, and the 32 lanes of a warp span eight rows, so a
+//    warp instruction issues eight small transactions (a 32-byte sector fetched
+//    for 8 bytes used). Here a stage is four consecutive super-blocks of all 32
+//    columns, loaded as contiguous 576-byte row segments into threadgroup memory
+//    (a stage is 32 * 576 = 18432 B and every warp instruction reads 512
+//    contiguous bytes), and the lanes decode from threadgroup memory.
+// 2. Persistence. A fixed grid of threadgroups takes column tiles from a device
+//    counter (or by tgid stride) and loops, so the tile count no longer sets the
+//    grid size.
+//
+// Pipeline: single threadgroup buffer plus a register prefetch - the global
+// loads of stage i+1 are issued into registers before the matmul of stage i and
+// written behind one barrier. The staging buffer is reused as the cross-
+// simdgroup partial sums (8 * 512 floats) after the K loop.
+struct GemmPersistParams {
+    uint32_t M;            // live rows, 1..16
+    uint32_t N;            // output columns
+    uint32_t K;            // reduction length, a multiple of 1024
+    uint32_t tiles;        // ceil(N / 32)
+    uint32_t n_tgs;        // grid size (static-stride mode only)
+    uint32_t use_counter;  // 1 = work counter, 0 = tgid stride
+};
+
+constant uint kPersistBlocks = 4u;                     // super-blocks per stage
+constant uint kPersistRow = 144u * kPersistBlocks;     // 576 bytes/row/stage
+constant uint kPersistU4PerRow = kPersistRow / 16u;    // 36 uint4 per row
+constant uint kPersistU4 = 32u * kPersistU4PerRow;     // 1152 uint4 per stage
+constant uint kPersistPerRow = 8u;                     // threads per row (32 rows)
+constant uint kPersistLds = (kPersistU4PerRow + kPersistPerRow - 1u) / kPersistPerRow;
+
+// Staging geometry: thread (r = tid / 8, o = tid % 8) loads the uint4 at
+// u = o + 8 * l of row r, so no division or bounds arithmetic is needed past the
+// thread's own row.
+kernel void gemm_persist_q4k(
+    device const half*  A [[buffer(0)]],   // [16, K]
+    device const uchar* W [[buffer(1)]],   // [N][K/256][144]
+    device float*       C [[buffer(2)]],   // [M, N]
+    device atomic_uint* counter [[buffer(3)]],
+    constant GemmPersistParams& p [[buffer(4)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    ushort lane                [[thread_index_in_simdgroup]],
+    ushort sg                  [[simdgroup_index_in_threadgroup]],
+    ushort tid                 [[thread_index_in_threadgroup]])
+{
+    threadgroup uint4 stage[kPersistU4];       // 18432 B
+    threadgroup uint next_tile;
+
+    const ushort2 coord = ushort2(((lane >> 3) & 1u) * 8 + (lane & 1u) * 4,
+                                  ((lane >> 4) & 1u) * 4 + ((lane >> 1) & 3u));
+    const uint l0 = 4u * (coord.x / 4u);
+    const uint srow = tid / kPersistPerRow;        // staged row this thread feeds
+    const uint soff = tid % kPersistPerRow;        // uint4 offset within the row
+
+    auto step = [&](uint input) {
+        return tensor(const_cast<device half*>(A) + input, extents<int, 16, 16>(),
+                      array<int, 2>{1, int(p.K)});
+    };
+    constexpr auto descriptor = matmul2d_descriptor(16, 32, 16, false, true, false,
+                                                    matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descriptor, execution_simdgroup> op;
+    auto first = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto second = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto slice = step(0);
+    auto sums = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
+
+    const uint nblk = p.K >> 8;
+    const uint nst = nblk / kPersistBlocks;
+    const uint row_bytes = nblk * 144u;
+    const uint groups = kPersistBlocks * 8u;   // 32-value groups per stage
+    const uint per = groups / 8u;              // groups per simdgroup
+    const uint stride = p.n_tgs;
+    const uint base = srow * kPersistU4PerRow + soff;
+
+    uint4 pre[kPersistLds];
+    uint tile = p.use_counter ? 0u : uint(tgid.x);
+    for (;;) {
+        // Taking the next tile is also the barrier that frees the staging
+        // buffer after the previous tile's reduction.
+        if (p.use_counter) {
+            if (tid == 0u) next_tile = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            tile = next_tile;
+        } else {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tile >= p.tiles) break;
+        const uint column0 = tile * 32u;
+        const uint col = min(column0 + srow, p.N - 1u);
+
+        #pragma unroll
+        for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
+
+        // Stage `st`: four super-blocks of this thread's row into pre[].
+        auto fetch = [&](uint st) {
+            const device uint4* src =
+                (const device uint4*)(W + size_t(col) * row_bytes + size_t(st * kPersistBlocks) * 144u);
+            #pragma unroll
+            for (uint l = 0; l < kPersistLds; ++l) {
+                const uint u = soff + kPersistPerRow * l;
+                if (u < kPersistU4PerRow) pre[l] = src[u];
+            }
+        };
+        auto publish = [&]() {
+            #pragma unroll
+            for (uint l = 0; l < kPersistLds; ++l) {
+                const uint u = soff + kPersistPerRow * l;
+                if (u < kPersistU4PerRow) stage[base + l * kPersistPerRow] = pre[l];
+            }
+        };
+
+        fetch(0u);
+        publish();
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint st = 0; st < nst; ++st) {
+            if (st + 1u < nst) fetch(st + 1u);
+            #pragma unroll
+            for (uint m = 0; m < per; ++m) {
+                const uint gi = uint(sg) + 8u * m;      // stage-local group
+                const uint g = st * groups + gi;        // 32-value group of K
+                const uint bi = gi >> 3;                // super-block within stage
+                const uint s = gi & 7u;                 // sub-block within block
+                const uint jg = s >> 1, nib = (s & 1u) ? 4u : 0u;
+                auto a0 = step(g * 32u);
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const uint row = uint(coord.y) + 8u * j;
+                    // Word index of this column's super-block header.
+                    const uint4 hw = stage[row * kPersistU4PerRow + bi * 9u];
+                    const float d = float(as_type<half>(ushort(hw.x)));
+                    const float dmin = float(as_type<half>(ushort(hw.x >> 16)));
+                    uint sc, mn;
+                    if (s < 4u) {
+                        sc = (hw.y >> (8u * s)) & 0x3Fu;
+                        mn = (hw.z >> (8u * s)) & 0x3Fu;
+                    } else {
+                        const uint jj = 8u * (s - 4u);
+                        const uint q8 = (hw.w >> jj) & 0xFFu;
+                        const uint q0 = (hw.y >> jj) & 0xFFu;
+                        const uint q4 = (hw.z >> jj) & 0xFFu;
+                        sc = (q8 & 0xFu) | ((q0 >> 6) << 4);
+                        mn = (q8 >> 4) | ((q4 >> 6) << 4);
+                    }
+                    const float ds = d * float(sc), ms = dmin * float(mn);
+                    // Nibble plane word: byte offset 16 + 32*jg + l0 within the block;
+                    // 32*jg is 2 uint4, l0 selects a word of the uint4 at +16.
+                    const uint4 qw = stage[row * kPersistU4PerRow + bi * 9u + 1u + 2u * jg];
+                    const uint4 qw2 = stage[row * kPersistU4PerRow + bi * 9u + 2u + 2u * jg];
+                    const uint qword = (l0 == 0u) ? qw.x : (l0 == 4u) ? qw.y : (l0 == 8u) ? qw.z : qw.w;
+                    const uint qword2 = (l0 == 0u) ? qw2.x : (l0 == 4u) ? qw2.y : (l0 == 8u) ? qw2.z : qw2.w;
+                    const uint qlo = (qword >> nib) & 0x0F0F0F0Fu;
+                    const uint qhi = (qword2 >> nib) & 0x0F0F0F0Fu;
+                    const half4 lo = half4(float4(as_type<uchar4>(qlo)) * ds - ms);
+                    const half4 hi = half4(float4(as_type<uchar4>(qhi)) * ds - ms);
+                    first[4u * j + 0u] = lo[0]; first[4u * j + 1u] = lo[1];
+                    first[4u * j + 2u] = lo[2]; first[4u * j + 3u] = lo[3];
+                    second[4u * j + 0u] = hi[0]; second[4u * j + 1u] = hi[1];
+                    second[4u * j + 2u] = hi[2]; second[4u * j + 3u] = hi[3];
+                }
+                auto a1 = step(g * 32u + 16u);
+                op.run(a0, first, sums);
+                op.run(a1, second, sums);
+            }
+            if (st + 1u < nst) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                publish();
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* part = (threadgroup float*)stage;
+        #pragma unroll
+        for (ushort e = 0; e < sums.get_capacity(); ++e) {
+            const uint row = uint(coord.y) + 8u * ((e >> 2) & 1u);
+            const uint colx = uint(coord.x) + 16u * (e >> 3) + (e & 3u);
+            part[uint(sg) * 512u + row * 32u + colx] = float(sums[e]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint idx = tid; idx < 512u; idx += 256u) {
+            const uint row = idx / 32u, c2 = idx % 32u;
+            if (row < p.M && column0 + c2 < p.N) {
+                float v = part[idx];
+                #pragma unroll
+                for (uint s = 1; s < 8u; ++s) v += part[s * 512u + idx];
+                C[size_t(row) * p.N + column0 + c2] = v;
+            }
+        }
+        tile += stride;
+    }
+}
+
 // block_q5_K: d (f16) | dmin (f16) | scales[12] | qh[32] | qs[128], 176 bytes.
 // Same nibble planes as q4_K plus a fifth bit: qh[l] holds the high bit of the
 // value at l in all four 64-value groups, one bit per group per nibble plane

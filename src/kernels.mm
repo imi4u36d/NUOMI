@@ -125,6 +125,7 @@ struct PSOCache {
     void* gemm_tile_q8_0 = nullptr;
     void* gemm_tile_q4k = nullptr;
     void* gemm_tile_q5k = nullptr;
+    void* gemm_persist_q4k = nullptr;
     void* gemm_tile_reduce = nullptr;
     void* probe_mm32 = nullptr;
     void* probe_mm8 = nullptr;
@@ -291,6 +292,7 @@ void k_iq3s_gemm_m16(MetalContext& ctx, const MetalBufferView& A_bf16,
 
 namespace {
 struct GemmTileParams { uint32_t M, N, K, g0, ng, cstride; };
+struct GemmPersistParams { uint32_t M, N, K, tiles, n_tgs, use_counter; };
 struct TileReduceParams { uint32_t M, N, sp; };
 struct ProbeParams { uint32_t K; };
 
@@ -373,6 +375,48 @@ void k_gemm_tile_q5k(MetalContext& ctx, const MetalBufferView& A_f16,
     auto& c = get_pso_cache(ctx);
     gemm_tile_dispatch(ctx, c.gemm_tile_q5k, "gemm_tile_q5k", A_f16, W, C_f32, M, N, K,
                         1u, 0u, K / 32u, 0u);
+}
+
+namespace {
+// The persistent tile takes its tiles from a device atomic counter, which must be
+// zero when the dispatch starts. It is a 4-byte slot in shared memory written on
+// the CPU at encode time, so the call cycles through slots: with 64 of them a
+// batch would have to encode more than 64 persistent dispatches before an
+// in-flight one could be reset under it.
+struct PersistCounterScratch { std::shared_ptr<MetalBuffer> buf; uint32_t slot = 0; };
+PersistCounterScratch& persist_counter_scratch(MetalContext& ctx) {
+    static std::mutex mu;
+    static std::unordered_map<uint64_t, std::unique_ptr<PersistCounterScratch>> m;
+    static thread_local uint64_t tl_id = 0;
+    static thread_local PersistCounterScratch* tl = nullptr;
+    const uint64_t id = ctx.instance_id();
+    if (tl_id == id && tl) return *tl;
+    std::lock_guard<std::mutex> lock(mu);
+    auto& slot = m[id];
+    if (!slot) slot = std::make_unique<PersistCounterScratch>();
+    tl_id = id;
+    tl = slot.get();
+    return *tl;
+}
+} // namespace
+
+uint32_t k_gemm_persist_q4k(MetalContext& ctx, const MetalBufferView& A_f16,
+                            const MetalBufferView& W, const MetalBufferView& C_f32,
+                            uint32_t M, uint32_t N, uint32_t K,
+                            uint32_t n_tgs, bool use_counter) {
+    if (M == 0 || N == 0 || K == 0) return 0;
+    auto& c = get_pso_cache(ctx);
+    void* pso = pso_fixed(ctx, c.gemm_persist_q4k, "gemm_persist_q4k");
+    const uint32_t tiles = (N + 31u) / 32u;
+    if (n_tgs == 0u || n_tgs > tiles) n_tgs = tiles;
+    auto& s = persist_counter_scratch(ctx);
+    if (!s.buf) s.buf = ctx.alloc_shared(64u * sizeof(uint32_t), true);
+    const uint32_t slot = s.slot++ & 63u;
+    static_cast<uint32_t*>(s.buf->cpu_ptr)[slot] = 0u;
+    GemmPersistParams p{M, N, K, tiles, n_tgs, use_counter ? 1u : 0u};
+    MetalBufferView bufs[4] = {A_f16, W, C_f32, {s.buf.get(), size_t(slot) * sizeof(uint32_t)}};
+    ctx.dispatch_grid_pso(pso, n_tgs, 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p), 4);
+    return n_tgs;
 }
 
 void k_cast_x_f32_to_f16_pad16(MetalContext& ctx, const MetalBufferView& X_f32,

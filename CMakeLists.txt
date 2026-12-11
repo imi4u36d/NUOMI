@@ -122,3 +122,6 @@ target_link_libraries(test_gemv_wide PRIVATE nuomi_core)
 
 add_executable(test_quant_audit tests/test_quant_audit.cpp)
 target_link_libraries(test_quant_audit PRIVATE nuomi_core)
+
+add_executable(test_persistent_gemm tests/test_persistent_gemm.cpp)
+target_link_libraries(test_persistent_gemm PRIVATE nuomi_core)
