@@ -114,6 +114,98 @@ struct Shape { uint32_t N, K; const char* name; };
 
 struct RefErr { double abs = 0.0, norm = 0.0; };
 
+
+namespace {
+
+// Pipelined register-fragment tiles (gemm_tile_q4k_pl / _q5k_pl) against the
+// current serialized tile, at the two shapes the qkvz/ssm_out types run. The
+// pipelined kernel keeps the same lane map, fragment fill and run order, so the
+// check is bit-equality with the current tile, not a tolerance.
+void run_pipe_section(MetalContext& ctx, Flusher& flush, int& failures) {
+    struct PShape { GGMLType t; uint32_t N, K; const char* name; double bar; };
+    const PShape shapes[] = {
+        {GGMLType::Q4_K, 12288, 2048, "q4_k qkvz    N=12288 K=2048", 300.0},
+        {GGMLType::Q4_K,  4096, 2048, "q4_k ssm_out N=4096  K=2048", 220.0},
+        {GGMLType::Q5_K, 12288, 2048, "q5_k qkvz    N=12288 K=2048", 300.0},
+        {GGMLType::Q5_K,  4096, 2048, "q5_k ssm_out N=4096  K=2048", 220.0},
+    };
+    constexpr uint32_t kM = 8, kMaxM = 16;
+    std::printf("=== fragment pipelining (Q4_K / Q5_K 32-wide tile, M=%u) ===\n", kM);
+    for (const auto& s : shapes) {
+        const size_t rb = static_cast<size_t>(ggml_row_size(s.t, static_cast<int64_t>(s.K)));
+        const size_t w_bytes = rb * s.N;
+        auto W = ctx.alloc_shared(w_bytes);
+        auto A = ctx.alloc_shared(size_t(16) * s.K * sizeof(uint16_t));
+        auto Y0 = ctx.alloc_shared(size_t(kMaxM) * s.N * sizeof(float));
+        auto Y1 = ctx.alloc_shared(size_t(kMaxM) * s.N * sizeof(float));
+        auto Y2 = ctx.alloc_shared(size_t(kMaxM) * s.N * sizeof(float));
+
+        std::vector<float> row(s.K);
+        auto* wdst = static_cast<uint8_t*>(W->cpu_ptr);
+        for (uint32_t n = 0; n < s.N; ++n) {
+            for (uint32_t k = 0; k < s.K; ++k) row[k] = next_f();
+            quantize_row(s.t, row.data(), wdst + size_t(n) * rb, s.K);
+        }
+        std::vector<float> xf(size_t(kMaxM) * s.K);
+        for (auto& v : xf) v = next_f();
+        auto* ah = static_cast<uint16_t*>(A->cpu_ptr);
+        for (size_t i = 0; i < xf.size(); ++i) ah[i] = fp32_to_fp16(xf[i]);
+
+        const MetalBufferView Av{A.get(), 0}, Wv{W.get(), 0}, Y0v{Y0.get(), 0},
+                              Y1v{Y1.get(), 0};
+        const bool q4 = (s.t == GGMLType::Q4_K);
+        auto cur = [&] {
+            if (q4) k_gemm_tile_q4k(ctx, Av, Wv, Y0v, kM, s.N, s.K);
+            else    k_gemm_tile_q5k(ctx, Av, Wv, Y0v, kM, s.N, s.K);
+        };
+        auto pip = [&](bool pipe) {
+            if (q4) k_gemm_tile_q4k_pl(ctx, Av, Wv, Y1v, kM, s.N, s.K, pipe);
+            else    k_gemm_tile_q5k_pl(ctx, Av, Wv, Y1v, kM, s.N, s.K, pipe);
+        };
+
+        ctx.begin_batch(false);
+        cur();
+        pip(true);
+        ctx.end_batch_and_wait();
+        const auto* y0 = static_cast<const uint32_t*>(Y0->cpu_ptr);
+        const auto* y1 = static_cast<const uint32_t*>(Y1->cpu_ptr);
+        size_t diff = 0;
+        for (size_t i = 0; i < size_t(kM) * s.N; ++i) if (y0[i] != y1[i]) ++diff;
+
+        const double cur_ms = bench_cold(ctx, flush, cur);
+        const double pip_ms = bench_cold(ctx, flush, [&] { pip(true); });
+        const double ser_ms = bench_cold(ctx, flush, [&] { pip(false); });
+        const double pr_pip = paired_ratio(ctx, flush, cur, [&] { pip(true); });
+        const double pr_ser = paired_ratio(ctx, flush, cur, [&] { pip(false); });
+        const double pip_gbs = double(w_bytes) / pip_ms / 1e6;
+        std::printf("  %s\n", s.name);
+        std::printf("    current tile      %7.4f ms  %6.1f GB/s\n", cur_ms,
+                    double(w_bytes) / cur_ms / 1e6);
+        std::printf("    pipelined         %7.4f ms  %6.1f GB/s  (paired pipelined/current %.2f)  | paired control %7.4f ms (paired control/current %.2f)\n",
+                    pip_ms, pip_gbs, pr_pip, ser_ms, pr_ser);
+        std::printf("    prefetch gain over the same pairing (control/pipelined, median) %.2fx, paired %.2fx\n",
+                    ser_ms / pip_ms, 1.0 / pr_ser * pr_pip);
+
+        // 5x determinism of the pipelined kernel.
+        uint64_t h0 = 0;
+        bool det = true;
+        for (int rep = 0; rep < 5; ++rep) {
+            std::memset(Y1->cpu_ptr, 0xA5, size_t(kM) * s.N * sizeof(float));
+            ctx.begin_batch(false);
+            pip(true);
+            ctx.end_batch_and_wait();
+            const uint64_t h = fnv(Y1->cpu_ptr, size_t(kM) * s.N * sizeof(float));
+            if (rep == 0) h0 = h; else if (h != h0) det = false;
+        }
+        std::printf("    bit-identical to the current tile: %s (%zu differing words)  | 5x FNV %s\n",
+                    diff == 0 ? "yes" : "NO", diff, det ? "identical" : "DIFFER");
+        std::printf("    bar %.0f GB/s: %s\n\n", s.bar,
+                    pip_gbs >= s.bar ? "MET" : "NOT MET");
+        if (diff != 0 || !det) ++failures;
+    }
+}
+
+} // namespace
 } // namespace
 
 int main() {
@@ -138,6 +230,8 @@ int main() {
     std::printf("device %s  tg mem %u B  UMA copy %.1f GB/s\n\n",
                 ctx->device_info().name.c_str(), ctx->device_info().max_threadgroup_memory,
                 ctx->measure_uma_bandwidth_gbps(512ULL << 20, 10));
+
+    run_pipe_section(*ctx, flush, failures);
 
     // Persistent grid sizes worth measuring: waves of a 40-core class GPU up to
     // the full tile grid (n_tgs == tiles is the coalesced-staging control with

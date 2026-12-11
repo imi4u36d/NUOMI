@@ -70,6 +70,26 @@ void k_gemm_tile_q5k(MetalContext& ctx, const MetalBufferView& A_f16,
                      const MetalBufferView& W, const MetalBufferView& C_f32,
                      uint32_t M, uint32_t N, uint32_t K);    // W = block_q5_K rows
 
+// Paired + pipelined variants of the Q4_K / Q5_K 32-column tiles
+// (gemm_tile_q4k_pl / _q5k_pl). Identical lane map, fragment fill, arithmetic
+// and MMA order, so the output is bit-identical to k_gemm_tile_q4k / _q5k; the
+// changes are (a) sub-blocks 2k and 2k+1 share the same nibble-plane words, so
+// one load per column per plane feeds both groups, and (b) the next group pair's
+// words are prefetched into registers before the current pair's four runs
+// (pipe = false issues them after, the serialized control). Preconditions: K %
+// 512 == 0 (slices start on a pair boundary) and the single-pass grid, i.e. one
+// threadgroup per 32 columns, 256 threads, K split over eight simdgroups, no
+// K-split partials. k_matmul routes Q4_K/Q5_K here only under
+// NUOMI_TILE_PIPE=1: measured 203 GB/s vs 258 for the current tile at
+// N=12288/K=2048 M=8, i.e. it does not win at the shape level
+// (tests/test_persistent_gemm.cpp).
+void k_gemm_tile_q4k_pl(MetalContext& ctx, const MetalBufferView& A_f16,
+                        const MetalBufferView& W, const MetalBufferView& C_f32,
+                        uint32_t M, uint32_t N, uint32_t K, bool pipe = true);
+void k_gemm_tile_q5k_pl(MetalContext& ctx, const MetalBufferView& A_f16,
+                        const MetalBufferView& W, const MetalBufferView& C_f32,
+                        uint32_t M, uint32_t N, uint32_t K, bool pipe = true);
+
 // Persistent Q4_K tile (gemm_persist_q4k): the same 32-column matmul2d
 // decomposition and Q4_K decode as k_gemm_tile_q4k, but each tile's weights are
 // staged into 18432 B of threadgroup memory as contiguous 576-byte row segments

@@ -126,6 +126,8 @@ struct PSOCache {
     void* gemm_tile_q4k = nullptr;
     void* gemm_tile_q5k = nullptr;
     void* gemm_persist_q4k = nullptr;
+    void* gemm_tile_q4k_pl = nullptr;
+    void* gemm_tile_q5k_pl = nullptr;
     void* gemm_tile_reduce = nullptr;
     void* probe_mm32 = nullptr;
     void* probe_mm8 = nullptr;
@@ -293,6 +295,7 @@ void k_iq3s_gemm_m16(MetalContext& ctx, const MetalBufferView& A_bf16,
 namespace {
 struct GemmTileParams { uint32_t M, N, K, g0, ng, cstride; };
 struct GemmPersistParams { uint32_t M, N, K, tiles, n_tgs, use_counter; };
+struct GemmTilePipeParams { uint32_t M, N, K, g0, ng, cstride, pipe; };
 struct TileReduceParams { uint32_t M, N, sp; };
 struct ProbeParams { uint32_t K; };
 
@@ -400,6 +403,38 @@ PersistCounterScratch& persist_counter_scratch(MetalContext& ctx) {
 }
 } // namespace
 
+namespace {
+// Pipelined register-fragment tile dispatch (see gemm_tile_q4k_pl in
+// shaders/nuomi_iq3s_gemm.metal). Same grid as the current tile: one 256-thread
+// threadgroup per 32-column tile, K split over the eight simdgroups.
+void gemm_tile_pipe_dispatch(MetalContext& ctx, void*& slot, const char* name,
+                             const MetalBufferView& A_f16, const MetalBufferView& W,
+                             const MetalBufferView& C_f32, uint32_t M, uint32_t N,
+                             uint32_t K, uint32_t sp, uint32_t g0, uint32_t ng,
+                             uint32_t cstride, bool pipe) {
+    void* pso = pso_fixed(ctx, slot, name);
+    GemmTilePipeParams p{M, N, K, g0, ng, cstride, pipe ? 1u : 0u};
+    MetalBufferView bufs[3] = {A_f16, W, C_f32};
+    ctx.dispatch_grid_pso(pso, (N + 31u) / 32u, sp, 1, 256, 1, 1, bufs, 3, &p, sizeof(p), 3);
+}
+} // namespace
+
+void k_gemm_tile_q4k_pl(MetalContext& ctx, const MetalBufferView& A_f16,
+                        const MetalBufferView& W, const MetalBufferView& C_f32,
+                        uint32_t M, uint32_t N, uint32_t K, bool pipe) {
+    auto& c = get_pso_cache(ctx);
+    gemm_tile_pipe_dispatch(ctx, c.gemm_tile_q4k_pl, "gemm_tile_q4k_pl", A_f16, W, C_f32,
+                            M, N, K, 1u, 0u, K / 32u, 0u, pipe);
+}
+
+void k_gemm_tile_q5k_pl(MetalContext& ctx, const MetalBufferView& A_f16,
+                        const MetalBufferView& W, const MetalBufferView& C_f32,
+                        uint32_t M, uint32_t N, uint32_t K, bool pipe) {
+    auto& c = get_pso_cache(ctx);
+    gemm_tile_pipe_dispatch(ctx, c.gemm_tile_q5k_pl, "gemm_tile_q5k_pl", A_f16, W, C_f32,
+                            M, N, K, 1u, 0u, K / 32u, 0u, pipe);
+}
+
 uint32_t k_gemm_persist_q4k(MetalContext& ctx, const MetalBufferView& A_f16,
                             const MetalBufferView& W, const MetalBufferView& C_f32,
                             uint32_t M, uint32_t N, uint32_t K,
@@ -457,6 +492,7 @@ void k_gemm_tile_m16(MetalContext& ctx, GGMLType t,
     // NG = K/32 groups; a slice must hold a whole number of groups per
     // simdgroup, so split only divides NG and NG/sp stays a multiple of 8.
     auto& c = get_pso_cache(ctx);
+    static const bool tile_pipe = (std::getenv("NUOMI_TILE_PIPE") != nullptr);
     const uint32_t tiles = (N + 31u) / 32u;
     const uint32_t ng_total = K / 32u;
     static const bool split_off = (std::getenv("NUOMI_NO_GEMM_TILE_SPLIT") != nullptr);
@@ -492,9 +528,21 @@ void k_gemm_tile_m16(MetalContext& ctx, GGMLType t,
                 gemm_tile_dispatch(ctx, c.gemm_tile_q8_0, "gemm_tile_q8_0", A16_f16, W, dst, M, N, K, nsp, g0, ng, cstride);
                 break;
             case GGMLType::Q4_K:
+                // NUOMI_TILE_PIPE=1 routes the two qkvz/ssm_out types through the
+                // fragment-pipelined tile (gemm_tile_q4k_pl / _q5k_pl); the split
+                // path stays on the serialized tile because the pipelined one has
+                // no partial-output variant.
+                if (tile_pipe && nsp == 1u) {
+                    k_gemm_tile_q4k_pl(ctx, A16_f16, W, dst, M, N, K, true);
+                    break;
+                }
                 gemm_tile_dispatch(ctx, c.gemm_tile_q4k, "gemm_tile_q4k", A16_f16, W, dst, M, N, K, nsp, g0, ng, cstride);
                 break;
             case GGMLType::Q5_K:
+                if (tile_pipe && nsp == 1u) {
+                    k_gemm_tile_q5k_pl(ctx, A16_f16, W, dst, M, N, K, true);
+                    break;
+                }
                 gemm_tile_dispatch(ctx, c.gemm_tile_q5k, "gemm_tile_q5k", A16_f16, W, dst, M, N, K, nsp, g0, ng, cstride);
                 break;
             default:

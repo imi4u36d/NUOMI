@@ -1147,3 +1147,357 @@ kernel void moe_probe_stream(
     }
     if (acc == 0xdeadbeefu) out[size_t(u) * (p.N / 16u) + tgid.x] = float(lane);
 }
+
+// ---- paired / pipelined register-fragment tiles (Q4_K, Q5_K) -------------
+// gemm_tile_q4k/q5k load one 32-value group's weight words, decode them into the
+// matmul2d right-input fragments and then run that group's two K=16 tensor ops,
+// so each group pays a device-load stall before its MMA and the next group's
+// loads wait for the MMA. Two changes here; both keep the lane map, the fragment
+// fill and the MMA order, so the output is bit-identical to gemm_tile_*.
+//
+// 1. Pairing. Sub-blocks 2k and 2k+1 of a super-block are the low and high
+//    nibbles of the same plane words, so one 4-byte load per column per plane
+//    serves both groups: eight quant words per super-block instead of sixteen,
+//    four load batches instead of eight, and each batch feeds four tensor ops
+//    instead of two. Slices must therefore start on a pair boundary, i.e.
+//    per = ng/8 must be even (K % 512 == 0 for the tile's single-pass grid).
+// 2. Prefetch. With p.pipe != 0 the next pair's eight words are loaded into
+//    registers before the current pair's four runs, so their latency overlaps
+//    the tensor ops. p.pipe == 0 issues them after the runs - the serialized
+//    control with identical pairing and arithmetic.
+struct GemmTilePipeParams {
+    uint32_t M, N, K, g0, ng, cstride, pipe;
+};
+
+kernel void gemm_tile_q4k_pl(
+    device const half*  A [[buffer(0)]],   // [16, K]
+    device const uchar* W [[buffer(1)]],   // [N][K/256][144]
+    device float*       C [[buffer(2)]],   // [M, N]
+    constant GemmTilePipeParams& p [[buffer(3)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    ushort lane                [[thread_index_in_simdgroup]],
+    ushort sg                  [[simdgroup_index_in_threadgroup]],
+    ushort tid                 [[thread_index_in_threadgroup]])
+{
+    const uint column0 = tgid.x * 32u;
+    if (column0 >= p.N) return;
+    const uint row_bytes = (p.K / 256u) * 144u;
+    const ushort2 coord = ushort2(((lane >> 3) & 1u) * 8 + (lane & 1u) * 4,
+                                  ((lane >> 4) & 1u) * 4 + ((lane >> 1) & 3u));
+    const uint l0 = 4u * (coord.x / 4u);
+
+    auto step = [&](uint input) {
+        return tensor(const_cast<device half*>(A) + input, extents<int, 16, 16>(),
+                      array<int, 2>{1, int(p.K)});
+    };
+    constexpr auto descriptor = matmul2d_descriptor(16, 32, 16, false, true, false,
+                                                    matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descriptor, execution_simdgroup> op;
+    auto first = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto second = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto slice = step(0);
+    auto sums = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
+    #pragma unroll
+    for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
+
+    const uint per = p.ng / 8u;
+    uint g = p.g0 + tgid.y * p.ng + uint(sg) * per;
+    const uint g_end = g + per;
+
+    uint hdr[4], s0w[4], s1w[4], s2w[4];   // super-block header per column
+    uint qp[4], qp2[4];                    // current pair's plane words
+    uint qn[4], qn2[4];                    // next pair's
+
+#define TILE_EMIT_Q4K(GG) do { \
+        const uint s_ = (GG) & 7u; \
+        const uint nib_ = (s_ & 1u) ? 4u : 0u; \
+        auto a0_ = step((GG) * 32u); \
+        _Pragma("clang loop unroll(full)") \
+        for (uint j = 0; j < 4; ++j) { \
+            const float d_ = float(as_type<half>(ushort(hdr[j]))); \
+            const float dmin_ = float(as_type<half>(ushort(hdr[j] >> 16))); \
+            uint sc_, mn_; \
+            if (s_ < 4u) { \
+                sc_ = (s0w[j] >> (8u * s_)) & 0x3Fu; \
+                mn_ = (s1w[j] >> (8u * s_)) & 0x3Fu; \
+            } else { \
+                const uint jj_ = 8u * (s_ - 4u); \
+                const uint q8_ = (s2w[j] >> jj_) & 0xFFu; \
+                const uint q0_ = (s0w[j] >> jj_) & 0xFFu; \
+                const uint q4_ = (s1w[j] >> jj_) & 0xFFu; \
+                sc_ = (q8_ & 0xFu) | ((q0_ >> 6) << 4); \
+                mn_ = (q8_ >> 4) | ((q4_ >> 6) << 4); \
+            } \
+            const float ds_ = d_ * float(sc_), ms_ = dmin_ * float(mn_); \
+            const uint qlo_ = (qp[j] >> nib_) & 0x0F0F0F0Fu; \
+            const uint qhi_ = (qp2[j] >> nib_) & 0x0F0F0F0Fu; \
+            const half4 lo_ = half4(float4(as_type<uchar4>(qlo_)) * ds_ - ms_); \
+            const half4 hi_ = half4(float4(as_type<uchar4>(qhi_)) * ds_ - ms_); \
+            first[4u * j + 0u] = lo_[0]; first[4u * j + 1u] = lo_[1]; \
+            first[4u * j + 2u] = lo_[2]; first[4u * j + 3u] = lo_[3]; \
+            second[4u * j + 0u] = hi_[0]; second[4u * j + 1u] = hi_[1]; \
+            second[4u * j + 2u] = hi_[2]; second[4u * j + 3u] = hi_[3]; \
+        } \
+        auto a1_ = step((GG) * 32u + 16u); \
+        op.run(a0_, first, sums); \
+        op.run(a1_, second, sums); \
+    } while (0)
+
+    uint cur_blk = g >> 3;
+    {
+        // Prime: header of the first super-block and the first pair's words.
+        const uint boff = cur_blk * 144u;
+        const uint qoff = boff + 16u + 32u * ((g & 7u) >> 1);
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            const uint n = min(column0 + uint(coord.y) + 8u * j, p.N - 1u);
+            const device uchar* base = W + size_t(n) * row_bytes;
+            const device uchar* blk = base + boff;
+            hdr[j] = as_type<uint>(tile_u8x4(blk));
+            s0w[j] = as_type<uint>(tile_u8x4(blk + 4u));
+            s1w[j] = as_type<uint>(tile_u8x4(blk + 8u));
+            s2w[j] = as_type<uint>(tile_u8x4(blk + 12u));
+            const device uchar* qb = base + qoff + l0;
+            qp[j] = as_type<uint>(tile_u8x4(qb));
+            qp2[j] = as_type<uint>(tile_u8x4(qb + 16u));
+        }
+    }
+
+    while (g < g_end) {
+        const uint g2 = g + 2u;                    // next pair
+        const bool more = g2 < g_end;
+        const bool new_block = more && ((g2 >> 3) != cur_blk);
+        if (p.pipe != 0u && more) {
+            const uint qoff = (g2 >> 3) * 144u + 16u + 32u * ((g2 & 7u) >> 1);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const uint n = min(column0 + uint(coord.y) + 8u * j, p.N - 1u);
+                const device uchar* qb = W + size_t(n) * row_bytes + qoff + l0;
+                qn[j] = as_type<uint>(tile_u8x4(qb));
+                qn2[j] = as_type<uint>(tile_u8x4(qb + 16u));
+            }
+        }
+
+        TILE_EMIT_Q4K(g);
+        TILE_EMIT_Q4K(g + 1u);
+
+        if (more) {
+            if (p.pipe != 0u) {
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) { qp[j] = qn[j]; qp2[j] = qn2[j]; }
+            } else {
+                const uint qoff = (g2 >> 3) * 144u + 16u + 32u * ((g2 & 7u) >> 1);
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const uint n = min(column0 + uint(coord.y) + 8u * j, p.N - 1u);
+                    const device uchar* qb = W + size_t(n) * row_bytes + qoff + l0;
+                    qp[j] = as_type<uint>(tile_u8x4(qb));
+                    qp2[j] = as_type<uint>(tile_u8x4(qb + 16u));
+                }
+            }
+            if (new_block) {
+                const uint boff = (g2 >> 3) * 144u;
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const uint n = min(column0 + uint(coord.y) + 8u * j, p.N - 1u);
+                    const device uchar* blk = W + size_t(n) * row_bytes + boff;
+                    hdr[j] = as_type<uint>(tile_u8x4(blk));
+                    s0w[j] = as_type<uint>(tile_u8x4(blk + 4u));
+                    s1w[j] = as_type<uint>(tile_u8x4(blk + 8u));
+                    s2w[j] = as_type<uint>(tile_u8x4(blk + 12u));
+                }
+                cur_blk = g2 >> 3;
+            }
+        }
+        g = g2;
+    }
+
+    threadgroup float part[4096];
+    #pragma unroll
+    for (ushort e = 0; e < sums.get_capacity(); ++e) {
+        const uint row = uint(coord.y) + 8u * ((e >> 2) & 1u);
+        const uint col = uint(coord.x) + 16u * (e >> 3) + (e & 3u);
+        part[uint(sg) * 512u + row * 32u + col] = float(sums[e]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint slice_idx = (p.cstride != 0u) ? uint(tgid.y) : 0u;
+    device float* Cs = C + size_t(slice_idx) * p.cstride;
+    for (uint idx = tid; idx < 512u; idx += 256u) {
+        const uint row = idx / 32u, col = idx % 32u;
+        if (row < p.M && column0 + col < p.N) {
+            float v = part[idx];
+            #pragma unroll
+            for (uint q = 1u; q < 8u; ++q) v += part[q * 512u + idx];
+            Cs[size_t(row) * p.N + column0 + col] = v;
+        }
+    }
+}
+
+kernel void gemm_tile_q5k_pl(
+    device const half*  A [[buffer(0)]],   // [16, K]
+    device const uchar* W [[buffer(1)]],   // [N][K/256][176]
+    device float*       C [[buffer(2)]],   // [M, N]
+    constant GemmTilePipeParams& p [[buffer(3)]],
+    uint2 tgid                 [[threadgroup_position_in_grid]],
+    ushort lane                [[thread_index_in_simdgroup]],
+    ushort sg                  [[simdgroup_index_in_threadgroup]],
+    ushort tid                 [[thread_index_in_threadgroup]])
+{
+    const uint column0 = tgid.x * 32u;
+    if (column0 >= p.N) return;
+    const uint row_bytes = (p.K / 256u) * 176u;
+    const ushort2 coord = ushort2(((lane >> 3) & 1u) * 8 + (lane & 1u) * 4,
+                                  ((lane >> 4) & 1u) * 4 + ((lane >> 1) & 3u));
+    const uint l0 = 4u * (coord.x / 4u);
+
+    auto step = [&](uint input) {
+        return tensor(const_cast<device half*>(A) + input, extents<int, 16, 16>(),
+                      array<int, 2>{1, int(p.K)});
+    };
+    constexpr auto descriptor = matmul2d_descriptor(16, 32, 16, false, true, false,
+                                                    matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<descriptor, execution_simdgroup> op;
+    auto first = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto second = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto slice = step(0);
+    auto sums = op.template get_destination_cooperative_tensor<decltype(slice), decltype(first), float>();
+    #pragma unroll
+    for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
+
+    const uint per = p.ng / 8u;
+    uint g = p.g0 + tgid.y * p.ng + uint(sg) * per;
+    const uint g_end = g + per;
+
+    uint hdr[4], s0w[4], s1w[4], s2w[4], qhw0[4], qhw1[4];
+    uint qp[4], qp2[4], qn[4], qn2[4];
+
+#define TILE_EMIT_Q5K(GG) do { \
+        const uint s_ = (GG) & 7u; \
+        const uint jg_ = s_ >> 1, nib_ = (s_ & 1u) ? 4u : 0u; \
+        const uint hbit_ = 2u * jg_ + (s_ & 1u); \
+        auto a0_ = step((GG) * 32u); \
+        _Pragma("clang loop unroll(full)") \
+        for (uint j = 0; j < 4; ++j) { \
+            const float d_ = float(as_type<half>(ushort(hdr[j]))); \
+            const float dmin_ = float(as_type<half>(ushort(hdr[j] >> 16))); \
+            uint sc_, mn_; \
+            if (s_ < 4u) { \
+                sc_ = (s0w[j] >> (8u * s_)) & 0x3Fu; \
+                mn_ = (s1w[j] >> (8u * s_)) & 0x3Fu; \
+            } else { \
+                const uint jj_ = 8u * (s_ - 4u); \
+                const uint q8_ = (s2w[j] >> jj_) & 0xFFu; \
+                const uint q0_ = (s0w[j] >> jj_) & 0xFFu; \
+                const uint q4_ = (s1w[j] >> jj_) & 0xFFu; \
+                sc_ = (q8_ & 0xFu) | ((q0_ >> 6) << 4); \
+                mn_ = (q8_ >> 4) | ((q4_ >> 6) << 4); \
+            } \
+            const float ds_ = d_ * float(sc_), ms_ = dmin_ * float(mn_); \
+            const uint qlo_ = (((qp[j] >> nib_) & 0x0F0F0F0Fu) | \
+                               (((qhw0[j] >> hbit_) & 0x01010101u) << 4)); \
+            const uint qhi_ = (((qp2[j] >> nib_) & 0x0F0F0F0Fu) | \
+                               (((qhw1[j] >> hbit_) & 0x01010101u) << 4)); \
+            const half4 lo_ = half4(float4(as_type<uchar4>(qlo_)) * ds_ - ms_); \
+            const half4 hi_ = half4(float4(as_type<uchar4>(qhi_)) * ds_ - ms_); \
+            first[4u * j + 0u] = lo_[0]; first[4u * j + 1u] = lo_[1]; \
+            first[4u * j + 2u] = lo_[2]; first[4u * j + 3u] = lo_[3]; \
+            second[4u * j + 0u] = hi_[0]; second[4u * j + 1u] = hi_[1]; \
+            second[4u * j + 2u] = hi_[2]; second[4u * j + 3u] = hi_[3]; \
+        } \
+        auto a1_ = step((GG) * 32u + 16u); \
+        op.run(a0_, first, sums); \
+        op.run(a1_, second, sums); \
+    } while (0)
+
+    uint cur_blk = g >> 3;
+    {
+        const uint boff = cur_blk * 176u;
+        const uint qoff = boff + 48u + 32u * ((g & 7u) >> 1);
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            const uint n = min(column0 + uint(coord.y) + 8u * j, p.N - 1u);
+            const device uchar* base = W + size_t(n) * row_bytes;
+            const device uchar* blk = base + boff;
+            hdr[j] = as_type<uint>(tile_u8x4(blk));
+            s0w[j] = as_type<uint>(tile_u8x4(blk + 4u));
+            s1w[j] = as_type<uint>(tile_u8x4(blk + 8u));
+            s2w[j] = as_type<uint>(tile_u8x4(blk + 12u));
+            qhw0[j] = as_type<uint>(tile_u8x4(blk + 16u + l0));
+            qhw1[j] = as_type<uint>(tile_u8x4(blk + 16u + 16u + l0));
+            const device uchar* qb = base + qoff + l0;
+            qp[j] = as_type<uint>(tile_u8x4(qb));
+            qp2[j] = as_type<uint>(tile_u8x4(qb + 16u));
+        }
+    }
+
+    while (g < g_end) {
+        const uint g2 = g + 2u;
+        const bool more = g2 < g_end;
+        const bool new_block = more && ((g2 >> 3) != cur_blk);
+        if (p.pipe != 0u && more) {
+            const uint qoff = (g2 >> 3) * 176u + 48u + 32u * ((g2 & 7u) >> 1);
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const uint n = min(column0 + uint(coord.y) + 8u * j, p.N - 1u);
+                const device uchar* qb = W + size_t(n) * row_bytes + qoff + l0;
+                qn[j] = as_type<uint>(tile_u8x4(qb));
+                qn2[j] = as_type<uint>(tile_u8x4(qb + 16u));
+            }
+        }
+
+        TILE_EMIT_Q5K(g);
+        TILE_EMIT_Q5K(g + 1u);
+
+        if (more) {
+            if (p.pipe != 0u) {
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) { qp[j] = qn[j]; qp2[j] = qn2[j]; }
+            } else {
+                const uint qoff = (g2 >> 3) * 176u + 48u + 32u * ((g2 & 7u) >> 1);
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const uint n = min(column0 + uint(coord.y) + 8u * j, p.N - 1u);
+                    const device uchar* qb = W + size_t(n) * row_bytes + qoff + l0;
+                    qp[j] = as_type<uint>(tile_u8x4(qb));
+                    qp2[j] = as_type<uint>(tile_u8x4(qb + 16u));
+                }
+            }
+            if (new_block) {
+                const uint boff = (g2 >> 3) * 176u;
+                #pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const uint n = min(column0 + uint(coord.y) + 8u * j, p.N - 1u);
+                    const device uchar* blk = W + size_t(n) * row_bytes + boff;
+                    hdr[j] = as_type<uint>(tile_u8x4(blk));
+                    s0w[j] = as_type<uint>(tile_u8x4(blk + 4u));
+                    s1w[j] = as_type<uint>(tile_u8x4(blk + 8u));
+                    s2w[j] = as_type<uint>(tile_u8x4(blk + 12u));
+                    qhw0[j] = as_type<uint>(tile_u8x4(blk + 16u + l0));
+                    qhw1[j] = as_type<uint>(tile_u8x4(blk + 16u + 16u + l0));
+                }
+                cur_blk = g2 >> 3;
+            }
+        }
+        g = g2;
+    }
+
+    threadgroup float part[4096];
+    #pragma unroll
+    for (ushort e = 0; e < sums.get_capacity(); ++e) {
+        const uint row = uint(coord.y) + 8u * ((e >> 2) & 1u);
+        const uint col = uint(coord.x) + 16u * (e >> 3) + (e & 3u);
+        part[uint(sg) * 512u + row * 32u + col] = float(sums[e]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint slice_idx = (p.cstride != 0u) ? uint(tgid.y) : 0u;
+    device float* Cs = C + size_t(slice_idx) * p.cstride;
+    for (uint idx = tid; idx < 512u; idx += 256u) {
+        const uint row = idx / 32u, col = idx % 32u;
+        if (row < p.M && column0 + col < p.N) {
+            float v = part[idx];
+            #pragma unroll
+            for (uint q = 1u; q < 8u; ++q) v += part[q * 512u + idx];
+            Cs[size_t(row) * p.N + column0 + col] = v;
+        }
+    }
+}
