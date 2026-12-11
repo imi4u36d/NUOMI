@@ -188,9 +188,12 @@ constant float tile_iq4nl_f[16] = {
 };
 
 struct GemmTileParams {
-    uint32_t M;  // live rows, 1..16 (A has 16 rows, the rest zero)
-    uint32_t N;  // output columns
-    uint32_t K;  // inputs, a multiple of 256
+    uint32_t M;      // live rows, 1..16 (A has 16 rows, the rest zero)
+    uint32_t N;      // output columns
+    uint32_t K;      // inputs (row stride of W and A), a multiple of 256
+    uint32_t g0;     // first 32-value group of slice 0 (K split)
+    uint32_t ng;     // 32-value groups per slice; ng/8 per simdgroup
+    uint32_t cstride;  // floats between slice partials (0 = single pass into C)
 };
 
 inline uchar4 tile_u8x4(const device uchar* p) { return uchar4(*(const device packed_uchar4*)p); }
@@ -200,7 +203,8 @@ inline float  tile_i8(uint v) { return float(as_type<int8_t>(uint8_t(v))); }
 template <typename Sums>
 inline void gemm_tile_store(thread Sums& sums, threadgroup float* part, ushort2 coord, ushort sg,
                             ushort tid, uint column0, device float* C,
-                            constant GemmTileParams& p) {
+                            constant GemmTileParams& p, uint slice) {
+    device float* Cslice = C + size_t(slice) * p.cstride;
     #pragma unroll
     for (ushort e = 0; e < sums.get_capacity(); ++e) {
         const uint row = uint(coord.y) + 8u * ((e >> 2) & 1u);
@@ -214,7 +218,7 @@ inline void gemm_tile_store(thread Sums& sums, threadgroup float* part, ushort2 
             float v = part[idx];
             #pragma unroll
             for (uint s = 1; s < 8u; ++s) v += part[s * 512u + idx];
-            C[size_t(row) * p.N + column0 + col] = v;
+            Cslice[size_t(row) * p.N + column0 + col] = v;
         }
     }
 }
@@ -235,7 +239,7 @@ kernel void gemm_tile_q6k(
 {
     const uint column0 = tgid.x * 32u;
     if (column0 >= p.N) return;
-    const uint G = p.K / 32u, row_bytes = (p.K / 256u) * 210u;
+    const uint row_bytes = (p.K / 256u) * 210u;
     const ushort2 coord = ushort2(((lane >> 3) & 1u) * 8 + (lane & 1u) * 4,
                                   ((lane >> 4) & 1u) * 4 + ((lane >> 1) & 3u));
     const uint l0 = 4u * (coord.x / 4u);
@@ -254,8 +258,9 @@ kernel void gemm_tile_q6k(
     #pragma unroll
     for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
 
-    const uint per = G / 8u;  // K partitions, one per simdgroup
-    uint g = sg * per;
+    const uint kslice = tgid.y;
+    const uint per = p.ng / 8u;  // K partitions, one per simdgroup
+    uint g = p.g0 + kslice * p.ng + sg * per;
     const uint g_end = g + per;
     while (g < g_end) {
         // One 128-value half (block b) holds four 32-value groups s0..; its ql
@@ -318,7 +323,8 @@ kernel void gemm_tile_q6k(
     }
 
     threadgroup float part[8][512];
-    gemm_tile_store(sums, &part[0][0], coord, sg, tid, column0, C, p);
+    gemm_tile_store(sums, &part[0][0], coord, sg, tid, column0, C, p,
+                    (p.cstride != 0u) ? uint(tgid.y) : 0u);
 }
 
 // block_iq4_xs: d (f16) | scales_h (u16) | scales_l[4] | qs[128], 136 bytes / 256.
@@ -337,7 +343,7 @@ kernel void gemm_tile_iq4_xs(
 {
     const uint column0 = tgid.x * 32u;
     if (column0 >= p.N) return;
-    const uint G = p.K / 32u, row_bytes = (p.K / 256u) * 136u;
+    const uint row_bytes = (p.K / 256u) * 136u;
     const ushort2 coord = ushort2(((lane >> 3) & 1u) * 8 + (lane & 1u) * 4,
                                   ((lane >> 4) & 1u) * 4 + ((lane >> 1) & 3u));
     const uint l0 = 4u * (coord.x / 4u);
@@ -356,8 +362,8 @@ kernel void gemm_tile_iq4_xs(
     #pragma unroll
     for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
 
-    const uint per = G / 8u;
-    const uint g_begin = sg * per, g_end = g_begin + per;
+    const uint per = p.ng / 8u;
+    const uint g_begin = p.g0 + tgid.y * p.ng + sg * per, g_end = g_begin + per;
     for (uint g = g_begin; g < g_end; ++g) {
         const uint blk_idx = g >> 3, ib = g & 7u;
         #pragma unroll
@@ -387,7 +393,8 @@ kernel void gemm_tile_iq4_xs(
     }
 
     threadgroup float part[8][512];
-    gemm_tile_store(sums, &part[0][0], coord, sg, tid, column0, C, p);
+    gemm_tile_store(sums, &part[0][0], coord, sg, tid, column0, C, p,
+                    (p.cstride != 0u) ? uint(tgid.y) : 0u);
 }
 
 // block_q8_0: d (f16) | qs[32] (int8), 34 bytes / 32 values. The lane's two
@@ -404,7 +411,7 @@ kernel void gemm_tile_q8_0(
 {
     const uint column0 = tgid.x * 32u;
     if (column0 >= p.N) return;
-    const uint G = p.K / 32u, row_bytes = G * 34u;
+    const uint row_bytes = (p.K / 32u) * 34u;
     const ushort2 coord = ushort2(((lane >> 3) & 1u) * 8 + (lane & 1u) * 4,
                                   ((lane >> 4) & 1u) * 4 + ((lane >> 1) & 3u));
     const uint l0 = 4u * (coord.x / 4u);
@@ -423,8 +430,8 @@ kernel void gemm_tile_q8_0(
     #pragma unroll
     for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
 
-    const uint per = G / 8u;
-    const uint g_begin = sg * per, g_end = g_begin + per;
+    const uint per = p.ng / 8u;
+    const uint g_begin = p.g0 + tgid.y * p.ng + sg * per, g_end = g_begin + per;
     for (uint g = g_begin; g < g_end; ++g) {
         #pragma unroll
         for (uint j = 0; j < 4; ++j) {
@@ -445,7 +452,8 @@ kernel void gemm_tile_q8_0(
     }
 
     threadgroup float part[8][512];
-    gemm_tile_store(sums, &part[0][0], coord, sg, tid, column0, C, p);
+    gemm_tile_store(sums, &part[0][0], coord, sg, tid, column0, C, p,
+                    (p.cstride != 0u) ? uint(tgid.y) : 0u);
 }
 
 // block_q4_K: d (f16) | dmin (f16) | scales[12] | qs[128], 144 bytes / 256.
@@ -466,7 +474,7 @@ kernel void gemm_tile_q4k(
 {
     const uint column0 = tgid.x * 32u;
     if (column0 >= p.N) return;
-    const uint G = p.K / 32u, row_bytes = (p.K / 256u) * 144u;
+    const uint row_bytes = (p.K / 256u) * 144u;
     const ushort2 coord = ushort2(((lane >> 3) & 1u) * 8 + (lane & 1u) * 4,
                                   ((lane >> 4) & 1u) * 4 + ((lane >> 1) & 3u));
     const uint l0 = 4u * (coord.x / 4u);
@@ -485,8 +493,9 @@ kernel void gemm_tile_q4k(
     #pragma unroll
     for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
 
-    const uint per = G / 8u;
-    uint g = sg * per;
+    const uint kslice = tgid.y;
+    const uint per = p.ng / 8u;
+    uint g = p.g0 + kslice * p.ng + sg * per;
     const uint g_end = g + per;
     while (g < g_end) {
         // One 256-value block carries d, dmin and twelve scale bytes for its
@@ -543,7 +552,8 @@ kernel void gemm_tile_q4k(
     }
 
     threadgroup float part[8][512];
-    gemm_tile_store(sums, &part[0][0], coord, sg, tid, column0, C, p);
+    gemm_tile_store(sums, &part[0][0], coord, sg, tid, column0, C, p,
+                    (p.cstride != 0u) ? uint(tgid.y) : 0u);
 }
 
 // block_q5_K: d (f16) | dmin (f16) | scales[12] | qh[32] | qs[128], 176 bytes.
@@ -562,7 +572,7 @@ kernel void gemm_tile_q5k(
 {
     const uint column0 = tgid.x * 32u;
     if (column0 >= p.N) return;
-    const uint G = p.K / 32u, row_bytes = (p.K / 256u) * 176u;
+    const uint row_bytes = (p.K / 256u) * 176u;
     const ushort2 coord = ushort2(((lane >> 3) & 1u) * 8 + (lane & 1u) * 4,
                                   ((lane >> 4) & 1u) * 4 + ((lane >> 1) & 3u));
     const uint l0 = 4u * (coord.x / 4u);
@@ -581,8 +591,9 @@ kernel void gemm_tile_q5k(
     #pragma unroll
     for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
 
-    const uint per = G / 8u;
-    uint g = sg * per;
+    const uint kslice = tgid.y;
+    const uint per = p.ng / 8u;
+    uint g = p.g0 + kslice * p.ng + sg * per;
     const uint g_end = g + per;
     while (g < g_end) {
         const uint blk_idx = g >> 3, s0 = g & 7u;
@@ -642,7 +653,28 @@ kernel void gemm_tile_q5k(
     }
 
     threadgroup float part[8][512];
-    gemm_tile_store(sums, &part[0][0], coord, sg, tid, column0, C, p);
+    gemm_tile_store(sums, &part[0][0], coord, sg, tid, column0, C, p,
+                    (p.cstride != 0u) ? uint(tgid.y) : 0u);
+}
+
+struct TileReduceParams {
+    uint32_t M, N, sp;
+};
+
+// Second stage of the K split: sum the sp fp32 partials of every live output
+// element in slice order 0..sp-1. Fixed order, no atomics, so repeated runs of
+// the same input produce identical bits.
+kernel void gemm_tile_reduce(
+    device const float* P [[buffer(0)]],   // [sp, M, N]
+    device float*       Y [[buffer(1)]],   // [M, N]
+    constant TileReduceParams& q [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const uint total = q.M * q.N;
+    if (gid >= total) return;
+    float v = P[gid];
+    for (uint s = 1; s < q.sp; ++s) v += P[size_t(s) * total + gid];
+    Y[gid] = v;
 }
 
 // X[M, K] f32 -> A[16, K] f16, rows >= M zeroed (the tile's A fragment is 16

@@ -125,6 +125,7 @@ struct PSOCache {
     void* gemm_tile_q8_0 = nullptr;
     void* gemm_tile_q4k = nullptr;
     void* gemm_tile_q5k = nullptr;
+    void* gemm_tile_reduce = nullptr;
     void* cast_x_f32_to_f16_pad16 = nullptr;
     void* mpp_gemm_nt_m16 = nullptr;
     void* mpp_gemm_nn = nullptr;
@@ -286,14 +287,47 @@ void k_iq3s_gemm_m16(MetalContext& ctx, const MetalBufferView& A_bf16,
 }
 
 namespace {
-struct GemmTileParams { uint32_t M, N, K; };
+struct GemmTileParams { uint32_t M, N, K, g0, ng, cstride; };
+struct TileReduceParams { uint32_t M, N, sp; };
+
 void gemm_tile_dispatch(MetalContext& ctx, void*& slot, const char* name,
                         const MetalBufferView& A_f16, const MetalBufferView& W,
-                        const MetalBufferView& C_f32, uint32_t M, uint32_t N, uint32_t K) {
+                        const MetalBufferView& C_f32, uint32_t M, uint32_t N, uint32_t K,
+                        uint32_t sp, uint32_t g0, uint32_t ng, uint32_t cstride,
+                        uint32_t threads = 256u) {
     void* pso = pso_fixed(ctx, slot, name);
-    GemmTileParams p{M, N, K};
+    GemmTileParams p{M, N, K, g0, ng, cstride};
     MetalBufferView bufs[3] = {A_f16, W, C_f32};
-    ctx.dispatch_grid_pso(pso, (N + 31u) / 32u, 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p), 3);
+    ctx.dispatch_grid_pso(pso, (N + 31u) / 32u, sp, 1, threads, 1, 1, bufs, 3, &p, sizeof(p), 3);
+}
+
+void gemm_tile_reduce_dispatch(MetalContext& ctx, const MetalBufferView& P,
+                               const MetalBufferView& Y, uint32_t M, uint32_t N, uint32_t sp) {
+    auto& c = get_pso_cache(ctx);
+    void* pso = pso_fixed(ctx, c.gemm_tile_reduce, "gemm_tile_reduce");
+    TileReduceParams q{M, N, sp};
+    MetalBufferView bufs[2] = {P, Y};
+    const uint32_t total = M * N;
+    ctx.dispatch_grid_pso(pso, (total + 255u) / 256u, 1, 1, 256, 1, 1, bufs, 2, &q, sizeof(q), 2);
+}
+
+// Partials for the K split: one fp32 copy of the live output rows per slice.
+// Sized on demand and reused; the split only engages for small column-tile
+// counts, so this stays a few MB at most.
+struct TileSplitScratch { std::shared_ptr<MetalBuffer> partials; };
+TileSplitScratch& tile_split_scratch(MetalContext& ctx) {
+    static std::mutex mu;
+    static std::unordered_map<uint64_t, std::unique_ptr<TileSplitScratch>> m;
+    static thread_local uint64_t tl_id = 0;
+    static thread_local TileSplitScratch* tl = nullptr;
+    const uint64_t id = ctx.instance_id();
+    if (tl_id == id && tl) return *tl;
+    std::lock_guard<std::mutex> lock(mu);
+    auto& slot = m[id];
+    if (!slot) slot = std::make_unique<TileSplitScratch>();
+    tl_id = id;
+    tl = slot.get();
+    return *tl;
 }
 } // namespace
 
@@ -301,35 +335,40 @@ void k_gemm_tile_q6k(MetalContext& ctx, const MetalBufferView& A_f16,
                      const MetalBufferView& W, const MetalBufferView& C_f32,
                      uint32_t M, uint32_t N, uint32_t K) {
     auto& c = get_pso_cache(ctx);
-    gemm_tile_dispatch(ctx, c.gemm_tile_q6k, "gemm_tile_q6k", A_f16, W, C_f32, M, N, K);
+    gemm_tile_dispatch(ctx, c.gemm_tile_q6k, "gemm_tile_q6k", A_f16, W, C_f32, M, N, K,
+                        1u, 0u, K / 32u, 0u);
 }
 
 void k_gemm_tile_iq4_xs(MetalContext& ctx, const MetalBufferView& A_f16,
                         const MetalBufferView& W, const MetalBufferView& C_f32,
                         uint32_t M, uint32_t N, uint32_t K) {
     auto& c = get_pso_cache(ctx);
-    gemm_tile_dispatch(ctx, c.gemm_tile_iq4_xs, "gemm_tile_iq4_xs", A_f16, W, C_f32, M, N, K);
+    gemm_tile_dispatch(ctx, c.gemm_tile_iq4_xs, "gemm_tile_iq4_xs", A_f16, W, C_f32, M, N, K,
+                        1u, 0u, K / 32u, 0u);
 }
 
 void k_gemm_tile_q8_0(MetalContext& ctx, const MetalBufferView& A_f16,
                       const MetalBufferView& W, const MetalBufferView& C_f32,
                       uint32_t M, uint32_t N, uint32_t K) {
     auto& c = get_pso_cache(ctx);
-    gemm_tile_dispatch(ctx, c.gemm_tile_q8_0, "gemm_tile_q8_0", A_f16, W, C_f32, M, N, K);
+    gemm_tile_dispatch(ctx, c.gemm_tile_q8_0, "gemm_tile_q8_0", A_f16, W, C_f32, M, N, K,
+                        1u, 0u, K / 32u, 0u);
 }
 
 void k_gemm_tile_q4k(MetalContext& ctx, const MetalBufferView& A_f16,
                      const MetalBufferView& W, const MetalBufferView& C_f32,
                      uint32_t M, uint32_t N, uint32_t K) {
     auto& c = get_pso_cache(ctx);
-    gemm_tile_dispatch(ctx, c.gemm_tile_q4k, "gemm_tile_q4k", A_f16, W, C_f32, M, N, K);
+    gemm_tile_dispatch(ctx, c.gemm_tile_q4k, "gemm_tile_q4k", A_f16, W, C_f32, M, N, K,
+                        1u, 0u, K / 32u, 0u);
 }
 
 void k_gemm_tile_q5k(MetalContext& ctx, const MetalBufferView& A_f16,
                      const MetalBufferView& W, const MetalBufferView& C_f32,
                      uint32_t M, uint32_t N, uint32_t K) {
     auto& c = get_pso_cache(ctx);
-    gemm_tile_dispatch(ctx, c.gemm_tile_q5k, "gemm_tile_q5k", A_f16, W, C_f32, M, N, K);
+    gemm_tile_dispatch(ctx, c.gemm_tile_q5k, "gemm_tile_q5k", A_f16, W, C_f32, M, N, K,
+                        1u, 0u, K / 32u, 0u);
 }
 
 void k_cast_x_f32_to_f16_pad16(MetalContext& ctx, const MetalBufferView& X_f32,
@@ -350,15 +389,76 @@ void k_gemm_tile_m16(MetalContext& ctx, GGMLType t,
     // The tile reads A16: under the concurrent encoder the cast and the tile
     // are independent dispatches and would overlap without this barrier.
     ctx.memory_barrier();
-    switch (t) {
-        case GGMLType::Q6_K:   k_gemm_tile_q6k(ctx, A16_f16, W, Y_f32, M, N, K); break;
-        case GGMLType::IQ4_XS: k_gemm_tile_iq4_xs(ctx, A16_f16, W, Y_f32, M, N, K); break;
-        case GGMLType::Q8_0:   k_gemm_tile_q8_0(ctx, A16_f16, W, Y_f32, M, N, K); break;
-        case GGMLType::Q4_K:   k_gemm_tile_q4k(ctx, A16_f16, W, Y_f32, M, N, K); break;
-        case GGMLType::Q5_K:   k_gemm_tile_q5k(ctx, A16_f16, W, Y_f32, M, N, K); break;
-        default:
-            throw std::runtime_error(std::string("No dense gemm tile for type ") + ggml_type_name(t));
+
+    // K-split policy. A column tile is 32 wide, so small-N projections launch
+    // too few threadgroups to fill the GPU (qkvz N=12288 is 384, ssm_out 128).
+    // Below the target we give each column tile 2..4 K slices, each still
+    // eight simdgroups, and reduce the fp32 partials in a second pass in fixed
+    // slice order. Large-N shapes (the 248k output head) stay single-pass.
+    // NG = K/32 groups; a slice must hold a whole number of groups per
+    // simdgroup, so split only divides NG and NG/sp stays a multiple of 8.
+    auto& c = get_pso_cache(ctx);
+    const uint32_t tiles = (N + 31u) / 32u;
+    const uint32_t ng_total = K / 32u;
+    static const bool split_off = (std::getenv("NUOMI_NO_GEMM_TILE_SPLIT") != nullptr);
+    static const char* split_env = std::getenv("NUOMI_TILE_SPLIT");
+    uint32_t sp = 1u;
+    // Default single-pass: the +5-10% seen in the per-shape microbench did not
+    // survive the step-level A/B (GDN 3.33 -> 3.38, sum 17.34 -> 17.51 ms at
+    // T=8). NUOMI_TILE_SPLIT=n forces it for further experiments.
+    if (!split_off) {
+        if (split_env) {
+            sp = static_cast<uint32_t>(std::max(1, std::atoi(split_env)));
+        } else if (false && ng_total == 64u && tiles <= 512u) {
+            // Measured (test_gemm_tile split sweep): only the K=2048 GDN shapes
+            // pay. 384 column tiles -> 2 slices (+8%), 128 tiles -> 4 slices
+            // (+8%); attn_output (K=4096, 64 tiles) and the 7760-tile head lose
+            // to the extra pass, so they stay single-pass.
+            sp = tiles >= 256u ? 2u : 4u;
+        }
+        sp = std::min(std::min(sp, 4u), ng_total / 8u);
+        while (sp > 1u && ((ng_total % sp) != 0u || ((ng_total / sp) % 8u) != 0u)) --sp;
     }
+
+    auto dispatch_type = [&](uint32_t nsp, uint32_t g0, uint32_t ng, uint32_t cstride,
+                             const MetalBufferView& dst) {
+        switch (t) {
+            case GGMLType::Q6_K:
+                gemm_tile_dispatch(ctx, c.gemm_tile_q6k, "gemm_tile_q6k", A16_f16, W, dst, M, N, K, nsp, g0, ng, cstride);
+                break;
+            case GGMLType::IQ4_XS:
+                gemm_tile_dispatch(ctx, c.gemm_tile_iq4_xs, "gemm_tile_iq4_xs", A16_f16, W, dst, M, N, K, nsp, g0, ng, cstride);
+                break;
+            case GGMLType::Q8_0:
+                gemm_tile_dispatch(ctx, c.gemm_tile_q8_0, "gemm_tile_q8_0", A16_f16, W, dst, M, N, K, nsp, g0, ng, cstride);
+                break;
+            case GGMLType::Q4_K:
+                gemm_tile_dispatch(ctx, c.gemm_tile_q4k, "gemm_tile_q4k", A16_f16, W, dst, M, N, K, nsp, g0, ng, cstride);
+                break;
+            case GGMLType::Q5_K:
+                gemm_tile_dispatch(ctx, c.gemm_tile_q5k, "gemm_tile_q5k", A16_f16, W, dst, M, N, K, nsp, g0, ng, cstride);
+                break;
+            default:
+                throw std::runtime_error(std::string("No dense gemm tile for type ") + ggml_type_name(t));
+        }
+    };
+
+    if (sp == 1u) {
+        dispatch_type(1u, 0u, ng_total, 0u, Y_f32);
+        return;
+    }
+    // One dispatch, gy = sp: threadgroup y is the slice, so the grid stays a
+    // single launch and the partial writes land in per-slice fp32 regions.
+    const size_t total = static_cast<size_t>(M) * N;
+    const size_t need = total * sp * sizeof(float);
+    auto& scratch = tile_split_scratch(ctx);
+    if (!scratch.partials || scratch.partials->length < need) {
+        scratch.partials = ctx.alloc_shared(need, false);
+    }
+    dispatch_type(sp, 0u, ng_total / sp, static_cast<uint32_t>(total),
+                  {scratch.partials.get(), 0});
+    ctx.memory_barrier();
+    gemm_tile_reduce_dispatch(ctx, {scratch.partials.get(), 0}, Y_f32, M, N, sp);
 }
 
 void k_mpp_gemm_nt(MetalContext& ctx,

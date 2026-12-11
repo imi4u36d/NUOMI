@@ -136,6 +136,8 @@ int main() {
     struct Shape { GGMLType t; uint32_t N, K; const char* name; };
     const Shape shapes[] = {
         {GGMLType::Q6_K,   248320, 2048, "q6_k   N=248320 K=2048 (Out head)"},
+        {GGMLType::Q6_K,    12288, 2048, "q6_k   N=12288  K=2048 (GDN qkvz)"},
+        {GGMLType::Q6_K,     4096, 2048, "q6_k   N=4096   K=2048 (GDN ssm_out)"},
         {GGMLType::Q5_K,    12288, 2048, "q5_k   N=12288  K=2048 (GDN qkvz)"},
         {GGMLType::Q4_K,    12288, 2048, "q4_k   N=12288  K=2048 (GDN qkvz)"},
         {GGMLType::Q5_K,     4096, 2048, "q5_k   N=4096   K=2048 (GDN ssm_out)"},
@@ -251,7 +253,25 @@ int main() {
                         e32.abs, e32.norm, e16.abs, e16.norm);
             std::printf("        vs old path max abs %.3g (norm %.2g)  |  ref max %.3g\n",
                         d_old, eold.norm, refmax);
-            const bool ok = (e16.norm <= 3e-5) && (e32.norm <= 5e-3);
+            uint64_t hash0 = 0;
+            bool det = true;
+            for (int rep = 0; rep < 5; ++rep) {
+                std::memset(Y_new->cpu_ptr, 0xA5, size_t(M) * s.N * sizeof(float));
+                ctx->begin_batch(false);
+                k_gemm_tile_m16(*ctx, s.t, Xv, A16v, Wv, Ynew, M, s.N, s.K);
+                ctx->end_batch_and_wait();
+                uint64_t h = 1469598103934665603ull;  // FNV-1a 64
+                const auto* yp = static_cast<const uint32_t*>(Y_new->cpu_ptr);
+                for (size_t i = 0; i < size_t(M) * s.N; ++i) {
+                    h ^= yp[i];
+                    h *= 1099511628211ull;
+                }
+                if (rep == 0) hash0 = h;
+                else if (h != hash0) det = false;
+            }
+            const bool ok = (e16.norm <= 3e-5) && (e32.norm <= 5e-3) && det;
+            std::printf("        5x FNV %s (%016llx)\n",
+                        det ? "identical" : "DIFFER", static_cast<unsigned long long>(hash0));
             std::printf("        %s\n", ok ? "PASS" : "FAIL");
             if (!ok) failures++;
         }
