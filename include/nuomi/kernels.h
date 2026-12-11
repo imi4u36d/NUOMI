@@ -74,6 +74,13 @@ void k_gemm_tile_q5k(MetalContext& ctx, const MetalBufferView& A_f16,
 void k_cast_x_f32_to_f16_pad16(MetalContext& ctx, const MetalBufferView& X_f32,
                                const MetalBufferView& A_f16, uint32_t M, uint32_t K);
 
+// Layout probe for the tile's cooperative tensors: one matmul2d run with a
+// unique-integer right fragment and a one-hot A. Writes the raw destination
+// words at out[lane * 64 + element]. m8 selects the M=8/K=16 descriptor, else
+// M=16/K=32. A_f16 is [16, K] f16, out_f32 holds 32 * 64 floats.
+void k_probe_mm(MetalContext& ctx, bool m8, const MetalBufferView& A_f16,
+                const MetalBufferView& out_f32, uint32_t K);
+
 // Cast + tile in one call: Y[M, N] = X[M, K] @ W[N, K]^T for Q6_K / Q5_K /
 // Q4_K / IQ4_XS / Q8_0. A16_f16 is caller scratch of at least 16 * K halves (rows >= M are
 // zeroed here). Preconditions: 1 <= M <= 16, K % 256 == 0. Throws for other

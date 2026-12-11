@@ -125,6 +125,131 @@ void run_tile(MetalContext& ctx, GGMLType t, const MetalBufferView& A16,
     }
 }
 
+// Lays out the matmul2d cooperative tensors with a one-hot A and a
+// unique-integer right fragment. Returns the (k, n) of every right-tensor
+// element; for the M=16/K=32 descriptor the destination map is already known
+// (it is the one the production tiles pass validation with), so this pins the
+// absolute column index. For the M=8 descriptor both maps are unknown, so it
+// only groups destination elements into columns and reports the k of each right
+// element.
+struct ProbeResult {
+    // right element (lane, e) -> right[k][n]
+    std::vector<std::pair<int, int>> right_kn;  // size 32 * capR, indexed lane*capR + e
+    // destination (lane, e) -> (m, n) via the known M=16 map, else group id
+    std::vector<std::pair<int, int>> dest_mn;   // size 32 * 64, -1 when empty
+    uint32_t capR = 0, capD = 0;
+    bool consistent = true;
+};
+
+static ProbeResult probe_layout(MetalContext& ctx, bool m8) {
+    const uint32_t Kg = m8 ? 16u : 32u;
+    const uint32_t capR = m8 ? 16u : 32u;
+    auto A = ctx.alloc_shared(16u * Kg * sizeof(uint16_t));
+    auto O = ctx.alloc_shared(32u * 64u * sizeof(float));
+    ProbeResult r;
+    r.capR = capR;
+    r.capD = 0;
+    r.right_kn.assign(32u * capR, {-1, -1});
+    std::vector<std::pair<int, int>> group(32u * 64u, {-1, -1});
+    std::vector<int> group_id(32u * 64u, -1);
+    for (uint32_t k0 = 0; k0 < Kg; ++k0) {
+        std::vector<uint16_t> one(16u * Kg), zero(16u * Kg);
+        for (uint32_t m = 0; m < 16u; ++m)
+            for (uint32_t k = 0; k < Kg; ++k)
+                one[m * Kg + k] = fp32_to_fp16(k == k0 ? 1.0f : 0.0f);
+        std::memcpy(A->cpu_ptr, one.data(), one.size() * 2);
+        const float sentinel = -1e9f;
+        std::fill(static_cast<float*>(O->cpu_ptr), static_cast<float*>(O->cpu_ptr) + 32u * 64u, sentinel);
+        ctx.begin_batch(false);
+        k_probe_mm(ctx, m8, {A.get(), 0}, {O.get(), 0}, Kg);
+        ctx.end_batch_and_wait();
+        const auto* out = static_cast<const float*>(O->cpu_ptr);
+        // Group the destination words of this one-hot run by their value.
+        for (uint32_t lane = 0; lane < 32u; ++lane) {
+            for (uint32_t e = 0; e < 64u; ++e) {
+                const float v = out[lane * 64u + e];
+                if (v == sentinel || v == 0.0f) continue;
+                const uint32_t u = uint32_t(v) - 1u;  // 0 .. 32*capR-1
+                const uint32_t lr = u / capR, er = u % capR;
+                if (r.right_kn[lr * capR + er].first >= 0 && r.right_kn[lr * capR + er].first != int(k0))
+                    r.consistent = false;
+                if (r.right_kn[lr * capR + er].first < 0) r.right_kn[lr * capR + er].first = int(k0);
+                auto& g = r.right_kn[lr * capR + er];
+                const int dest_idx = int(lane * 64u + e);
+                auto& gi = group[dest_idx];
+                if (gi.first < 0) gi = {dest_idx, int(u)};
+                // record the dest grouping keyed by u
+                if (group_id[dest_idx] < 0) group_id[dest_idx] = int(u);
+                if (!m8) {
+                    // known M=16 destination map: row/col from the lane/element
+                    const uint32_t x = ((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u;
+                    const uint32_t y = ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u);
+                    const uint32_t row = y + 8u * ((e >> 2) & 1u);
+                    const uint32_t col = x + 16u * (e >> 3) + (e & 3u);
+                    (void)row;
+                    if (g.second < 0) g.second = int(col);
+                    if (g.second != int(col)) r.consistent = false;
+                    r.right_kn[lr * capR + er].second = int(col);
+                }
+            }
+        }
+        if (m8) {
+            // dest partition: u -> smallest dest index carrying it = column stand-in
+            for (uint32_t d = 0; d < 32u * 64u; ++d)
+                if (group_id[d] >= 0 && group[d].second < 0) group[d].second = 0;
+        }
+    }
+    if (!m8) {
+        for (uint32_t i = 0; i < 32u * 64u; ++i) {
+            const uint32_t lane = i / 64u, e = i % 64u;
+            const uint32_t x = ((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u;
+            const uint32_t y = ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u);
+            r.dest_mn.push_back({int(y + 8u * ((e >> 2) & 1u)), int(x + 16u * (e >> 3) + (e & 3u))});
+        }
+        r.capD = 16;
+    } else if (m8) {
+        // Second sweep: A[m][k0] = m+1 makes every destination word (m+1)*u, so
+        // the row falls out of the first sweep's u.
+        r.dest_mn.assign(32u * 64u, {-1, -1});
+        for (uint32_t k0 = 0; k0 < 1u; ++k0) {  // one k is enough: all rows share n
+            std::vector<uint16_t> one(16u * Kg);
+            for (uint32_t m = 0; m < 16u; ++m)
+                for (uint32_t k = 0; k < Kg; ++k)
+                    one[m * Kg + k] = fp32_to_fp16(k == k0 ? float(m + 1) : 0.0f);
+            std::memcpy(A->cpu_ptr, one.data(), one.size() * 2);
+            std::fill(static_cast<float*>(O->cpu_ptr), static_cast<float*>(O->cpu_ptr) + 32u * 64u, -1e9f);
+            ctx.begin_batch(false);
+            k_probe_mm(ctx, m8, {A.get(), 0}, {O.get(), 0}, Kg);
+            ctx.end_batch_and_wait();
+            const auto* out = static_cast<const float*>(O->cpu_ptr);
+            for (uint32_t lane = 0; lane < 32u; ++lane) {
+                for (uint32_t e = 0; e < 8u; ++e) {
+                    const float v = out[lane * 64u + e];
+                    if (v == -1e9f || v == 0.0f) continue;
+                    const int u = group_id[lane * 64u + e];
+                    if (u < 0) continue;
+                    const int mrow = int(std::lround(v / float(u))) - 1;
+                    const uint32_t lr = uint32_t(u) / capR, er = uint32_t(u) % capR;
+                    const uint32_t xl = ((lr >> 3) & 1u) * 8u + (lr & 1u) * 4u;
+                    const uint32_t yl = ((lr >> 4) & 1u) * 4u + ((lr >> 1) & 3u);
+                    (void)xl;
+                    const uint32_t ncol = 8u * ((er % 16u) / 4u) + yl;
+                    r.dest_mn[lane * 64u + e] = {mrow, int(ncol)};
+                }
+            }
+        }
+        r.capD = 8;
+    }
+    if (false) {
+        for (uint32_t i = 0; i < 32u * 64u; ++i) {
+            const uint32_t u = group_id[i] >= 0 ? uint32_t(group_id[i]) : 0xFFFFFFFFu;
+            r.dest_mn.push_back({-1, u == 0xFFFFFFFFu ? -1 : int(u)});
+        }
+        r.capD = 8;
+    }
+    return r;
+}
+
 } // namespace
 
 int main() {
@@ -153,8 +278,55 @@ int main() {
     constexpr uint32_t kM = 8;      // reference row count for the traffic model
     constexpr uint32_t kMaxM = 16;  // tile A/row capacity (buffers sized for it)
 
-    std::printf("UMA copy %.1f GB/s\n\n", ctx->measure_uma_bandwidth_gbps(512ULL << 20, 10));
     int failures = 0;
+    std::printf("UMA copy %.1f GB/s\n\n", ctx->measure_uma_bandwidth_gbps(512ULL << 20, 10));
+
+    // ---- cooperative-tensor layout probe (K=32 single run, and M=8) --------
+    auto A = ctx->alloc_shared(16u * 32u * sizeof(uint16_t));
+    auto O = ctx->alloc_shared(32u * 64u * sizeof(float));
+    for (bool m8 : {false, true}) {
+        ProbeResult pr = probe_layout(*ctx, m8);
+        const uint32_t capR = pr.capR;
+        std::printf("probe %s: right tensor %u elems/lane, dest %u/lane, %s\n",
+                    m8 ? "M=8/K=16" : "M=16/K=32", capR, pr.capD,
+                    pr.consistent ? "consistent" : "INCONSISTENT");
+        for (uint32_t lr = 0; lr < 2u; ++lr) {
+            std::printf("  right lane %u:", lr);
+            for (uint32_t e = 0; e < capR; ++e) {
+                const auto& kn = pr.right_kn[lr * capR + e];
+                std::printf(" %u:%d,%d", e, kn.first, kn.second);
+            }
+            std::printf("\n");
+        }
+        if (!m8) {
+            for (uint32_t lane = 0; lane < 2u; ++lane) {
+                std::printf("  dest lane %u:", lane);
+                for (uint32_t e = 0; e < 16u; ++e) {
+                    const auto& mn = pr.dest_mn[lane * 64u + e];
+                    std::printf(" %u:%d,%d", e, mn.first, mn.second);
+                }
+                std::printf("\n");
+            }
+            // The K=32 run's right fragment must be exactly the two K=16
+            // fragments concatenated: element e<16 = (k 4*chunk+i, n 8*j+y),
+            // e>=16 = the same with k+16. This is what lets a tile dequant fill
+            // one tensor per 32-value group (measured neutral, see report).
+            bool ok = true;
+            for (uint32_t lane = 0; lane < 32u; ++lane) {
+                const uint32_t x = ((lane >> 3) & 1u) * 8u + (lane & 1u) * 4u;
+                const uint32_t y = ((lane >> 4) & 1u) * 4u + ((lane >> 1) & 3u);
+                for (uint32_t e = 0; e < 32u; ++e) {
+                    const uint32_t kk = (e >= 16u ? 16u : 0u) + (x / 4u) * 4u + (e & 3u);
+                    const uint32_t nn = 8u * ((e % 16u) / 4u) + y;
+                    const auto& kn = pr.right_kn[lane * 32u + e];
+                    if (kn.first != int(kk) || kn.second != int(nn)) ok = false;
+                }
+            }
+            std::printf("  K=32 fragment == K=16 pair concatenated: %s\n", ok ? "yes" : "NO");
+            if (!ok) failures++;
+        }
+        std::printf("\n");
+    }
     for (const auto& s : shapes) {
         const size_t rb = static_cast<size_t>(ggml_row_size(s.t, static_cast<int64_t>(s.K)));
         const size_t w_bytes = rb * s.N;

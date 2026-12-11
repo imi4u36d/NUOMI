@@ -126,6 +126,8 @@ struct PSOCache {
     void* gemm_tile_q4k = nullptr;
     void* gemm_tile_q5k = nullptr;
     void* gemm_tile_reduce = nullptr;
+    void* probe_mm32 = nullptr;
+    void* probe_mm8 = nullptr;
     void* cast_x_f32_to_f16_pad16 = nullptr;
     void* mpp_gemm_nt_m16 = nullptr;
     void* mpp_gemm_nn = nullptr;
@@ -289,6 +291,7 @@ void k_iq3s_gemm_m16(MetalContext& ctx, const MetalBufferView& A_bf16,
 namespace {
 struct GemmTileParams { uint32_t M, N, K, g0, ng, cstride; };
 struct TileReduceParams { uint32_t M, N, sp; };
+struct ProbeParams { uint32_t K; };
 
 void gemm_tile_dispatch(MetalContext& ctx, void*& slot, const char* name,
                         const MetalBufferView& A_f16, const MetalBufferView& W,
@@ -378,6 +381,16 @@ void k_cast_x_f32_to_f16_pad16(MetalContext& ctx, const MetalBufferView& X_f32,
     GemmTileParams p{M, 0, K};
     MetalBufferView bufs[2] = {X_f32, A_f16};
     ctx.dispatch_grid_pso(pso, (K + 255u) / 256u, 16, 1, 256, 1, 1, bufs, 2, &p, sizeof(p), 2);
+}
+
+void k_probe_mm(MetalContext& ctx, bool m8, const MetalBufferView& A_f16,
+                const MetalBufferView& out_f32, uint32_t K) {
+    auto& c = get_pso_cache(ctx);
+    void* pso = m8 ? pso_fixed(ctx, c.probe_mm8, "probe_mm8")
+                   : pso_fixed(ctx, c.probe_mm32, "probe_mm32");
+    ProbeParams p{K};
+    MetalBufferView bufs[2] = {A_f16, out_f32};
+    ctx.dispatch_grid_pso(pso, 1, 1, 1, 32, 1, 1, bufs, 2, &p, sizeof(p), 2);
 }
 
 void k_gemm_tile_m16(MetalContext& ctx, GGMLType t,

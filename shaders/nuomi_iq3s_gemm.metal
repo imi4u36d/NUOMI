@@ -657,6 +657,60 @@ kernel void gemm_tile_q5k(
                     (p.cstride != 0u) ? uint(tgid.y) : 0u);
 }
 
+// ---- layout probes -------------------------------------------------------
+// Single-run matmul2d probes: fill the right-input cooperative tensor with a
+// unique small integer per (lane, element), multiply by a one-hot A, and dump
+// the raw destination words. The (value, k) pairs recovered from `out` give the
+// exact lane/element -> (k, n) map of both cooperative tensors, with no
+// assumption about the layout.
+struct ProbeParams {
+    uint32_t K;    // A row stride (32 for the K=32 probes)
+};
+
+kernel void probe_mm32(   // M=16, K=32, N=32, one simdgroup
+    device const half* A [[buffer(0)]],
+    device float*      out [[buffer(1)]],
+    constant ProbeParams& p [[buffer(2)]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto right = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto a = tensor(const_cast<device half*>(A), extents<int, 32, 16>(), array<int, 2>{1, int(p.K)});
+    auto sums = op.template get_destination_cooperative_tensor<decltype(a), decltype(right), float>();
+    const uint capR = right.get_capacity();
+    #pragma unroll
+    for (ushort e = 0; e < capR; ++e) right[e] = half(1.0f + float(lane * capR + e));
+    #pragma unroll
+    for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
+    op.run(a, right, sums);
+    #pragma unroll
+    for (ushort e = 0; e < sums.get_capacity(); ++e) out[lane * 64u + e] = float(sums[e]);
+}
+
+kernel void probe_mm8(    // M=8, K=16, N=32, one simdgroup
+    device const half* A [[buffer(0)]],
+    device float*      out [[buffer(1)]],
+    constant ProbeParams& p [[buffer(2)]],
+    ushort lane [[thread_index_in_simdgroup]])
+{
+    constexpr auto desc = matmul2d_descriptor(8, 32, 16, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto right = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto a = tensor(const_cast<device half*>(A), extents<int, 16, 8>(), array<int, 2>{1, int(p.K)});
+    auto sums = op.template get_destination_cooperative_tensor<decltype(a), decltype(right), float>();
+    const uint capR = right.get_capacity();
+    #pragma unroll
+    for (ushort e = 0; e < capR; ++e) right[e] = half(1.0f + float(lane * capR + e));
+    #pragma unroll
+    for (ushort e = 0; e < sums.get_capacity(); ++e) sums[e] = 0.0f;
+    op.run(a, right, sums);
+    #pragma unroll
+    for (ushort e = 0; e < sums.get_capacity(); ++e) out[lane * 64u + e] = float(sums[e]);
+}
+
 struct TileReduceParams {
     uint32_t M, N, sp;
 };
