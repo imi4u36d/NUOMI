@@ -1735,8 +1735,8 @@ kernel void gemv_m8_2r_##NAME(                                                  
     const device uint8_t* w0 = W + size_t(row0) * row_bytes;                                           \
     const device uint8_t* w1 = has1 ? (w0 + row_bytes) : w0;                                           \
     const uint M = min(p.M, 8u);                                                                       \
-    float a0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};                                   \
-    float a1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};                                   \
+    float a0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};                                    \
+    float a1[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};                                    \
     if ((p.K & 255u) == 0u) {                                                                          \
         for (uint k0 = 0; k0 < p.K; k0 += 256u) {                                                      \
             float4 xv0[8], xv1[8];                                                                     \
@@ -1749,13 +1749,13 @@ kernel void gemv_m8_2r_##NAME(                                                  
             UNPACK8_FN(w0 + boff, lane, ww0, ww1, sc, nm);                                             \
             _Pragma("unroll")                                                                          \
             for (uint m = 0; m < 8u; ++m) {                                                            \
-                if (m < M) a0[m] += eval_unpack8(ww0, ww1, sc, nm, xv0[m], xv1[m], sum_x8(xv0[m], xv1[m])); \
+                if (m < M) a0[m] += eval_unpack8(ww0, ww1, sc, nm, xv0[m], xv1[m], sum_x8(xv0[m], xv1[m]));\
             }                                                                                          \
             if (has1) {                                                                                \
                 UNPACK8_FN(w1 + boff, lane, ww0, ww1, sc, nm);                                         \
                 _Pragma("unroll")                                                                      \
                 for (uint m = 0; m < 8u; ++m) {                                                        \
-                    if (m < M) a1[m] += eval_unpack8(ww0, ww1, sc, nm, xv0[m], xv1[m], sum_x8(xv0[m], xv1[m])); \
+                    if (m < M) a1[m] += eval_unpack8(ww0, ww1, sc, nm, xv0[m], xv1[m], sum_x8(xv0[m], xv1[m]));\
                 }                                                                                      \
             }                                                                                          \
         }                                                                                              \
@@ -3146,3 +3146,107 @@ DEFINE_MOE_GROUPED_X(iq2_xs,  BS_IQ2_XS,      unpack8_iq2_xs,  load_x4_contig,  
 DEFINE_MOE_GROUPED_X(iq2_s,   BS_IQ2_S,       unpack8_iq2_s,   load_x4_contig,  TG_SETUP_NONE)
 DEFINE_MOE_GROUPED_X(iq1_s,   BS_IQ1_S,       unpack8_iq1_s,   load_x4_contig,  TG_SETUP_NONE)
 DEFINE_MOE_GROUPED_X(iq1_m,   BS_IQ1_M,       unpack8_iq1_m,   load_x4_contig,  TG_SETUP_NONE)
+
+// ---------------- T=8 verify GEMV, 16 rows per threadgroup ----------------
+// The M>=5 path (gemv_m8_2r) gives a threadgroup 8 output rows and reserves 8
+// M-slots of X registers plus 8 accumulator slots per row pair for M<=8, so at
+// the T=8 verify width it already pays for 8 rows but only 2 per simdgroup.
+// This kernel gives a threadgroup 16 output rows (4 simdgroups x 4 rows) and
+// loads the 8 rows of X into registers once per 256-element K chunk.
+// Live state per thread: 16 float4 of X + 32 accumulators. The per-output
+// accumulation order matches gemv_m*_2r (same 256-K chunks, same lane->element
+// map, same simd_sum).
+// Only Q8_0 and Q6_K are instantiated. Preconditions: M <= GEMV_M8_MAXM,
+// K % 256 == 0.
+#define GEMV_M8_MAXM 8u
+#define GEMV_M8_SGS 4u
+#define GEMV_M8_ROWS_PER_SG 4u
+#define GEMV_M8_ROWS (GEMV_M8_SGS * GEMV_M8_ROWS_PER_SG)
+
+struct GemvM8UnpackQ8_0 {
+    static inline void apply(const device uint8_t* blk, uint lane,
+                             thread float4& w0, thread float4& w1,
+                             thread float& sc, thread float& nm) {
+        unpack8_q8_0(blk, lane, w0, w1, sc, nm);
+    }
+};
+
+struct GemvM8UnpackQ6_K {
+    static inline void apply(const device uint8_t* blk, uint lane,
+                             thread float4& w0, thread float4& w1,
+                             thread float& sc, thread float& nm) {
+        unpack8_q6_k(blk, lane, w0, w1, sc, nm);
+    }
+};
+
+template <uint STEP_BYTES, typename UNPACK>
+inline void gemv_m8_body(const device float* X, const device uint8_t* W,
+                         device float* Y, constant GemvParams& p,
+                         uint tgid, uint sgid, uint lane) {
+    constexpr uint MAXM = GEMV_M8_MAXM;
+    const uint M = min(p.M, MAXM);
+    const uint row0 = tgid * GEMV_M8_ROWS + sgid * GEMV_M8_ROWS_PER_SG;
+    const size_t row_bytes = (size_t(p.K) * STEP_BYTES) >> 8;
+    const device uint8_t* w_rows = W + size_t(row0) * row_bytes;
+
+    float acc[GEMV_M8_ROWS_PER_SG][MAXM];
+#pragma unroll
+    for (uint r = 0; r < GEMV_M8_ROWS_PER_SG; ++r)
+#pragma unroll
+        for (uint m = 0; m < MAXM; ++m) acc[r][m] = 0.0f;
+
+    const uint xstride = p.K >> 2; // float4s per X row
+    for (uint k0 = 0; k0 < p.K; k0 += 256u) {
+        const device float4* xp = (const device float4*)(X + k0 + lane * 8u);
+        float4 xv0[MAXM], xv1[MAXM];
+        float sx[MAXM];
+#pragma unroll
+        for (uint m = 0; m < MAXM; ++m) {
+            if (m < M) {
+                xv0[m] = xp[size_t(m) * xstride];
+                xv1[m] = xp[size_t(m) * xstride + 1u];
+                sx[m] = sum_x8(xv0[m], xv1[m]);
+            }
+        }
+        const device uint8_t* kblk = w_rows + size_t(k0 >> 8) * STEP_BYTES;
+#pragma unroll
+        for (uint r = 0; r < GEMV_M8_ROWS_PER_SG; ++r) {
+            if (row0 + r < p.N) {
+                float4 ww0, ww1; float sc, nm;
+                UNPACK::apply(kblk + size_t(r) * row_bytes, lane, ww0, ww1, sc, nm);
+#pragma unroll
+                for (uint m = 0; m < MAXM; ++m)
+                    if (m < M) acc[r][m] += eval_unpack8(ww0, ww1, sc, nm, xv0[m], xv1[m], sx[m]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (uint r = 0; r < GEMV_M8_ROWS_PER_SG; ++r) {
+        if (row0 + r < p.N) {
+#pragma unroll
+            for (uint m = 0; m < MAXM; ++m) {
+                if (m < M) {
+                    float s = simd_sum(acc[r][m]);
+                    if (lane == 0) Y[size_t(m) * size_t(p.N) + row0 + r] = s;
+                }
+            }
+        }
+    }
+}
+
+#define DEFINE_GEMV_M8_16R(NAME, STEP_BYTES, UNPACK_T)                          \
+kernel void gemv_m8_16r_##NAME(                                                 \
+    const device float* X   [[buffer(0)]],                                      \
+    const device uint8_t* W [[buffer(1)]],                                      \
+    device float* Y         [[buffer(2)]],                                      \
+    constant GemvParams& p  [[buffer(3)]],                                      \
+    uint  tgid              [[threadgroup_position_in_grid]],                   \
+    uint  sgid              [[simdgroup_index_in_threadgroup]],                 \
+    uint  lane              [[thread_index_in_simdgroup]])                      \
+{                                                                               \
+    gemv_m8_body<(STEP_BYTES), UNPACK_T>(X, W, Y, p, tgid, sgid, lane);         \
+}
+
+DEFINE_GEMV_M8_16R(q8_0, 8u * 34u, GemvM8UnpackQ8_0)
+DEFINE_GEMV_M8_16R(q6_k, BS_Q6_K,  GemvM8UnpackQ6_K)

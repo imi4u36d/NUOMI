@@ -1047,4 +1047,64 @@ void quantize_row(GGMLType t, const float* src, void* dst, int64_t n) {
     }
 }
 
+
+void repack_iq3s_planes(const void* src, uint32_t N, uint32_t K, uint8_t* plane0, uint16_t* meta) {
+    assert(N % 64u == 0u && K % 256u == 0u);
+    const auto* blocks = static_cast<const block_iq3_s*>(src);
+    const uint32_t G = K / 32u, U = K / 256u;
+    for (uint32_t n = 0; n < N; ++n) {
+        const block_iq3_s* row = blocks + static_cast<size_t>(n) * U;
+        uint8_t* prow = plane0 + static_cast<size_t>(n / 64u) * G * 64u * 16u;
+        uint16_t* mrow = meta + static_cast<size_t>(n / 64u) * U * 64u;
+        for (uint32_t g = 0; g < G; ++g) {
+            const block_iq3_s& b = row[g >> 3];
+            const uint32_t gb = g & 7u;
+            const uint32_t nib = (b.scales[gb >> 1] >> (4u * (gb & 1u))) & 0xFu;
+            const uint32_t qh = b.qh[gb];
+            const uint8_t* sg = b.signs + gb * 4u;
+            const uint8_t* q = b.qs + gb * 8u;
+            uint8_t* dst = prow + (static_cast<size_t>(g) * 64u + (n & 63u)) * 16u;
+            for (uint32_t c = 0; c < 4u; ++c) {
+                const uint32_t lo1 = q[c], lo2 = q[c + 4u];
+                const uint32_t b1 = (qh >> c) & 1u, b2 = (qh >> (c + 4u)) & 1u;
+                const uint32_t s1 = (sg[c >> 1] >> (4u * (c & 1u))) & 0xFu;
+                const uint32_t s2 = (sg[(c >> 1) + 2u] >> (4u * (c & 1u))) & 0xFu;
+                const uint32_t w = lo1 | (lo2 << 8) | ((s1 | (s2 << 4)) << 16) |
+                                   (b1 << 24) | (b2 << 25) | (nib << 26);
+                std::memcpy(dst + 4u * c, &w, 4);
+            }
+            if (gb == 0u) {
+                mrow[static_cast<size_t>(g >> 3) * 64u + (n & 63u)] = b.d;
+            }
+        }
+    }
+}
+
+void dequant_iq3s_planes(const uint8_t* plane0, const uint16_t* meta, uint32_t N, uint32_t K, float* out) {
+    assert(N % 64u == 0u && K % 256u == 0u);
+    const uint32_t G = K / 32u, U = K / 256u;
+    for (uint32_t n = 0; n < N; ++n) {
+        const uint8_t* prow = plane0 + static_cast<size_t>(n / 64u) * G * 64u * 16u;
+        const uint16_t* mrow = meta + static_cast<size_t>(n / 64u) * U * 64u;
+        for (uint32_t g = 0; g < G; ++g) {
+            const float d = fp16_to_fp32(mrow[static_cast<size_t>(g >> 3) * 64u + (n & 63u)]);
+            const uint8_t* src = prow + (static_cast<size_t>(g) * 64u + (n & 63u)) * 16u;
+            float* dst = out + static_cast<size_t>(n) * K + g * 32u;
+            for (uint32_t c = 0; c < 4u; ++c) {
+                uint32_t w;
+                std::memcpy(&w, src + 4u * c, 4);
+                const uint32_t e1 = w & 0xFFu, e2 = (w >> 8) & 0xFFu;
+                const uint32_t b1 = (w >> 24) & 1u, b2 = (w >> 25) & 1u;
+                const uint32_t s1 = (w >> 16) & 0xFu, s2 = (w >> 20) & 0xFu;
+                const float coef = d * (1.0f + 2.0f * float((w >> 26) & 0xFu));
+                const uint8_t* g1 = reinterpret_cast<const uint8_t*>(&iq3s_grid[e1 | (b1 << 8)]);
+                const uint8_t* g2 = reinterpret_cast<const uint8_t*>(&iq3s_grid[e2 | (b2 << 8)]);
+                for (uint32_t j = 0; j < 4u; ++j) {
+                    dst[4u * c + j] = coef * float(g1[j]) * (((s1 >> j) & 1u) ? -1.0f : 1.0f);
+                    dst[16u + 4u * c + j] = coef * float(g2[j]) * (((s2 >> j) & 1u) ? -1.0f : 1.0f);
+                }
+            }
+        }
+    }
+}
 } // namespace nuomi

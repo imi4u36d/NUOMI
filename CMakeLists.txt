@@ -77,3 +77,48 @@ target_link_libraries(bench_batch_decode PRIVATE nuomi_core)
 
 add_executable(test_kmatmul_multi tests/test_kmatmul_multi.cpp)
 target_link_libraries(test_kmatmul_multi PRIVATE nuomi_core)
+
+add_executable(test_dispatch_cost tests/test_dispatch_cost.cpp)
+target_link_libraries(test_dispatch_cost PRIVATE nuomi_core)
+
+add_executable(test_draft_forward tests/test_draft_forward.cpp)
+target_link_libraries(test_draft_forward PRIVATE nuomi_core)
+
+add_executable(test_tree_draft tests/test_tree_draft.cpp)
+target_link_libraries(test_tree_draft PRIVATE nuomi_core)
+
+add_executable(test_gdn_r16 tests/test_gdn_r16.cpp)
+target_link_libraries(test_gdn_r16 PRIVATE nuomi_core)
+
+add_executable(test_iq3s_planes tests/test_iq3s_planes.cpp)
+target_link_libraries(test_iq3s_planes PRIVATE nuomi_core)
+
+add_executable(test_iq3s_gemm tests/test_iq3s_gemm.cpp)
+target_link_libraries(test_iq3s_gemm PRIVATE nuomi_core)
+
+add_executable(test_gemm_tile tests/test_gemm_tile.cpp)
+target_link_libraries(test_gemm_tile PRIVATE nuomi_core)
+
+add_executable(test_moe_tile tests/test_moe_tile.cpp)
+target_link_libraries(test_moe_tile PRIVATE nuomi_core)
+
+add_executable(test_moe_paths tests/test_moe_paths.cpp
+    src/kernels.mm
+    src/metal_context.mm
+    src/quant_cpu.cpp
+    src/quant_tables.cpp)
+target_include_directories(test_moe_paths PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(test_moe_paths PRIVATE
+    $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+target_link_libraries(test_moe_paths PRIVATE
+    "-framework Metal"
+    "-framework Foundation")
+
+add_executable(test_tree_verify tests/test_tree_verify.cpp)
+target_link_libraries(test_tree_verify PRIVATE nuomi_core)
+
+add_executable(test_gemv_wide tests/test_gemv_wide.cpp)
+target_link_libraries(test_gemv_wide PRIVATE nuomi_core)
+
+add_executable(test_quant_audit tests/test_quant_audit.cpp)
+target_link_libraries(test_quant_audit PRIVATE nuomi_core)

@@ -98,6 +98,7 @@ struct PSOCache {
     void* gemv_m_4r[16]{};
     void* gemv_m_sk4[16]{};
     void* gemv_m8[16]{};
+    void* gemv_m8_16r[16]{};
     void* gemv_gate_up_swiglu[16]{};
     void* hc_down_inject_silu[16]{};
     void* hc_up_pre_gated_mean[16]{};
@@ -108,9 +109,24 @@ struct PSOCache {
     void* moe_down_grouped[16]{};
     void* moe_gate_up_swiglu_x[16]{};
     void* moe_down_slots_x[16]{};
+    void* moe_iq3s_gu = nullptr;
+    void* moe_iq3s_dn = nullptr;
+    void* moe_iq3s_gu_stage = nullptr;
+    void* moe_iq3s_gu_c16 = nullptr;
+    void* moe_probe_stream = nullptr;
+    void* moe_iq3s_dn_c16 = nullptr;
+    void* moe_iq3s_dn_stage = nullptr;
 
     void* cast_f32_to_f16 = nullptr;
     void* mpp_gemm_nt = nullptr;
+    void* iq3s_gemm_m16 = nullptr;
+    void* gemm_tile_q6k = nullptr;
+    void* gemm_tile_iq4_xs = nullptr;
+    void* gemm_tile_q8_0 = nullptr;
+    void* gemm_tile_q4k = nullptr;
+    void* gemm_tile_q5k = nullptr;
+    void* cast_x_f32_to_f16_pad16 = nullptr;
+    void* mpp_gemm_nt_m16 = nullptr;
     void* mpp_gemm_nn = nullptr;
     // Batched-decode (multi-slot) variants
     void* ple_dilated_conv1d_silu_add_slots = nullptr;
@@ -153,6 +169,7 @@ struct PSOCache {
     void* gdn_gates = nullptr;
     void* gdn_recurrent_step = nullptr;
     void* gdn_recurrent_step_fused = nullptr;
+    void* gdn_recurrent_step_fused_r16 = nullptr;
     void* gdn_norm_sigmoid_gate = nullptr;
     void* qsa_prepare_qkv_rope = nullptr;
     void* qsa_idx_store_k_only = nullptr;
@@ -163,6 +180,11 @@ struct PSOCache {
     void* qsa_idx_select_cells_par = nullptr;
     void* qsa_flash_attn_gate = nullptr;
     void* qsa_flash_attn_gate_hd256_4sg = nullptr;
+    // Tree-verify variants
+    void* gdn_conv1d_silu_l2norm_fused_tree = nullptr;
+    void* gdn_recurrent_step_fused_tree = nullptr;
+    void* qsa_flash_attn_gate_tree = nullptr;
+    void* qsa_flash_attn_gate_hd256_4sg_tree = nullptr;
     void* moe_router_topk_softmax = nullptr;
     void* moe_router_topk_softmax_grouped = nullptr;
     void* moe_build_expert_groups = nullptr;
@@ -250,6 +272,95 @@ void k_dequant_f16(MetalContext& ctx, GGMLType t,
     ctx.dispatch_grid_pso(pso, gx, N, 1, 128, 1, 1, bufs, 2, &p, sizeof(p), 2);
 }
 
+namespace {
+struct Iq3sParams { uint32_t M, N, K; };
+}
+void k_iq3s_gemm_m16(MetalContext& ctx, const MetalBufferView& A_bf16,
+                     const MetalBufferView& W0, const MetalBufferView& meta,
+                     const MetalBufferView& C_f32, uint32_t M, uint32_t N, uint32_t K) {
+    auto& c = get_pso_cache(ctx);
+    void* pso = pso_fixed(ctx, c.iq3s_gemm_m16, "iq3s_gemm_m16");
+    Iq3sParams p{M, N, K};
+    MetalBufferView bufs[4] = {A_bf16, W0, meta, C_f32};
+    ctx.dispatch_grid_pso(pso, (N + 31u) / 32u, 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p), 4);
+}
+
+namespace {
+struct GemmTileParams { uint32_t M, N, K; };
+void gemm_tile_dispatch(MetalContext& ctx, void*& slot, const char* name,
+                        const MetalBufferView& A_f16, const MetalBufferView& W,
+                        const MetalBufferView& C_f32, uint32_t M, uint32_t N, uint32_t K) {
+    void* pso = pso_fixed(ctx, slot, name);
+    GemmTileParams p{M, N, K};
+    MetalBufferView bufs[3] = {A_f16, W, C_f32};
+    ctx.dispatch_grid_pso(pso, (N + 31u) / 32u, 1, 1, 256, 1, 1, bufs, 3, &p, sizeof(p), 3);
+}
+} // namespace
+
+void k_gemm_tile_q6k(MetalContext& ctx, const MetalBufferView& A_f16,
+                     const MetalBufferView& W, const MetalBufferView& C_f32,
+                     uint32_t M, uint32_t N, uint32_t K) {
+    auto& c = get_pso_cache(ctx);
+    gemm_tile_dispatch(ctx, c.gemm_tile_q6k, "gemm_tile_q6k", A_f16, W, C_f32, M, N, K);
+}
+
+void k_gemm_tile_iq4_xs(MetalContext& ctx, const MetalBufferView& A_f16,
+                        const MetalBufferView& W, const MetalBufferView& C_f32,
+                        uint32_t M, uint32_t N, uint32_t K) {
+    auto& c = get_pso_cache(ctx);
+    gemm_tile_dispatch(ctx, c.gemm_tile_iq4_xs, "gemm_tile_iq4_xs", A_f16, W, C_f32, M, N, K);
+}
+
+void k_gemm_tile_q8_0(MetalContext& ctx, const MetalBufferView& A_f16,
+                      const MetalBufferView& W, const MetalBufferView& C_f32,
+                      uint32_t M, uint32_t N, uint32_t K) {
+    auto& c = get_pso_cache(ctx);
+    gemm_tile_dispatch(ctx, c.gemm_tile_q8_0, "gemm_tile_q8_0", A_f16, W, C_f32, M, N, K);
+}
+
+void k_gemm_tile_q4k(MetalContext& ctx, const MetalBufferView& A_f16,
+                     const MetalBufferView& W, const MetalBufferView& C_f32,
+                     uint32_t M, uint32_t N, uint32_t K) {
+    auto& c = get_pso_cache(ctx);
+    gemm_tile_dispatch(ctx, c.gemm_tile_q4k, "gemm_tile_q4k", A_f16, W, C_f32, M, N, K);
+}
+
+void k_gemm_tile_q5k(MetalContext& ctx, const MetalBufferView& A_f16,
+                     const MetalBufferView& W, const MetalBufferView& C_f32,
+                     uint32_t M, uint32_t N, uint32_t K) {
+    auto& c = get_pso_cache(ctx);
+    gemm_tile_dispatch(ctx, c.gemm_tile_q5k, "gemm_tile_q5k", A_f16, W, C_f32, M, N, K);
+}
+
+void k_cast_x_f32_to_f16_pad16(MetalContext& ctx, const MetalBufferView& X_f32,
+                               const MetalBufferView& A_f16, uint32_t M, uint32_t K) {
+    auto& c = get_pso_cache(ctx);
+    void* pso = pso_fixed(ctx, c.cast_x_f32_to_f16_pad16, "cast_x_f32_to_f16_pad16");
+    GemmTileParams p{M, 0, K};
+    MetalBufferView bufs[2] = {X_f32, A_f16};
+    ctx.dispatch_grid_pso(pso, (K + 255u) / 256u, 16, 1, 256, 1, 1, bufs, 2, &p, sizeof(p), 2);
+}
+
+void k_gemm_tile_m16(MetalContext& ctx, GGMLType t,
+                     const MetalBufferView& X_f32, const MetalBufferView& A16_f16,
+                     const MetalBufferView& W, const MetalBufferView& Y_f32,
+                     uint32_t M, uint32_t N, uint32_t K) {
+    if (M == 0 || N == 0 || K == 0) return;
+    k_cast_x_f32_to_f16_pad16(ctx, X_f32, A16_f16, M, K);
+    // The tile reads A16: under the concurrent encoder the cast and the tile
+    // are independent dispatches and would overlap without this barrier.
+    ctx.memory_barrier();
+    switch (t) {
+        case GGMLType::Q6_K:   k_gemm_tile_q6k(ctx, A16_f16, W, Y_f32, M, N, K); break;
+        case GGMLType::IQ4_XS: k_gemm_tile_iq4_xs(ctx, A16_f16, W, Y_f32, M, N, K); break;
+        case GGMLType::Q8_0:   k_gemm_tile_q8_0(ctx, A16_f16, W, Y_f32, M, N, K); break;
+        case GGMLType::Q4_K:   k_gemm_tile_q4k(ctx, A16_f16, W, Y_f32, M, N, K); break;
+        case GGMLType::Q5_K:   k_gemm_tile_q5k(ctx, A16_f16, W, Y_f32, M, N, K); break;
+        default:
+            throw std::runtime_error(std::string("No dense gemm tile for type ") + ggml_type_name(t));
+    }
+}
+
 void k_mpp_gemm_nt(MetalContext& ctx,
                    const MetalBufferView& A_f16, const MetalBufferView& B_f16, const MetalBufferView& C_f32,
                    uint32_t M, uint32_t N, uint32_t K) {
@@ -258,6 +369,18 @@ void k_mpp_gemm_nt(MetalContext& ctx,
     MppGemmParams p{M, N, K};
     uint32_t gx = (N + 31u) / 32u;
     uint32_t gy = (M + 63u) / 64u;
+    MetalBufferView bufs[3] = {A_f16, B_f16, C_f32};
+    ctx.dispatch_grid_pso(pso, gx, gy, 1, 128, 1, 1, bufs, 3, &p, sizeof(p), 3);
+}
+
+void k_mpp_gemm_nt_m16(MetalContext& ctx,
+                       const MetalBufferView& A_f16, const MetalBufferView& B_f16, const MetalBufferView& C_f32,
+                       uint32_t M, uint32_t N, uint32_t K) {
+    auto& c = get_pso_cache(ctx);
+    void* pso = pso_fixed(ctx, c.mpp_gemm_nt_m16, "mpp_gemm_nt_f16_f32_m16");
+    MppGemmParams p{M, N, K};
+    uint32_t gx = (N + 31u) / 32u;
+    uint32_t gy = (M + 15u) / 16u;
     MetalBufferView bufs[3] = {A_f16, B_f16, C_f32};
     ctx.dispatch_grid_pso(pso, gx, gy, 1, 128, 1, 1, bufs, 3, &p, sizeof(p), 3);
 }
@@ -281,7 +404,30 @@ void k_matmul(MetalContext& ctx, GPUScratch& scratch, GGMLType t,
     auto& c = get_pso_cache(ctx);
 
     static const bool no_mpp = (std::getenv("NUOMI_NO_MPP") != nullptr);
-    if (!force_gemv && !no_mpp && M >= 8) {
+    static const bool mpp_m16 = (std::getenv("NUOMI_MPP_M16") != nullptr);
+    // Dense in-kernel-dequant tile (shaders/nuomi_iq3s_gemm.metal): measured at
+    // M=8, Q6_K head 2.08x, IQ4_XS 1.46-1.58x, Q8_0 1.4-2.0x, Q5_K 1.5-1.6x,
+    // Q4_K 1.85x over gemv_m8_2r.
+    // Tiles need K%256==0 and N%32==0; f16 A/B fragments are the same precision
+    // class as the MPP prefill path.
+    // M>=5: the tile always computes 16 rows, so it loses at the M=1..4 widths
+    // (tests/test_gemm_tile.cpp M sweep: 0.48-0.93x at M=1..4 vs 1.4-2.1x at
+    // M=5..8); below five rows the single-pass GEMV stays faster.
+    // Default on (deterministic after the A16 cast barrier; e2e green).
+    // NUOMI_NO_GEMM_TILE=1 falls back to the GEMV path.
+    static const bool gemm_tile_off = (std::getenv("NUOMI_NO_GEMM_TILE") != nullptr);
+    if (!force_gemv && !gemm_tile_off && M >= 5u && M <= 16u && (K % 256u) == 0u && (N % 32u) == 0u &&
+        (t == GGMLType::Q6_K || t == GGMLType::IQ4_XS || t == GGMLType::Q8_0 ||
+         t == GGMLType::Q4_K || t == GGMLType::Q5_K)) {
+        scratch.ensure(ctx, size_t(16) * K * sizeof(uint16_t), 0);
+        k_gemm_tile_m16(ctx, t, X, {scratch.x_f16.get(), 0}, W, Y, M, N, K);
+        return;
+    }
+    // once enough token rows amortize that traffic. Measured on M5 Max with
+    // the 16-row tile: T=16 GEMV 38.7 ms vs MPP 44.8, T=24 MPP 51.6 vs GEMV
+    // 53.6, so the crossover is 20..24 rows. M=8..23 stays on GEMV unless
+    // NUOMI_MPP_M16=1 forces the 16-row tile there.
+    if (!force_gemv && !no_mpp && (M >= 24 || (mpp_m16 && M >= 8))) {
         size_t x_bytes = static_cast<size_t>(M) * K * sizeof(uint16_t);
         size_t w_bytes = static_cast<size_t>(N) * K * sizeof(uint16_t);
         // The MPP path dequantizes W to F16 once, then runs tensor_ops matmul2d.
@@ -297,10 +443,12 @@ void k_matmul(MetalContext& ctx, GPUScratch& scratch, GGMLType t,
             if (t != GGMLType::F16) {
                 k_dequant_f16(ctx, t, W, {scratch.w_f16.get(), 0}, N, K);
                 ctx.memory_barrier();
-                k_mpp_gemm_nt(ctx, {scratch.x_f16.get(), 0}, {scratch.w_f16.get(), 0}, Y, M, N, K);
+                if (mpp_m16 && M <= 32u) k_mpp_gemm_nt_m16(ctx, {scratch.x_f16.get(), 0}, {scratch.w_f16.get(), 0}, Y, M, N, K);
+                else k_mpp_gemm_nt(ctx, {scratch.x_f16.get(), 0}, {scratch.w_f16.get(), 0}, Y, M, N, K);
             } else {
                 ctx.memory_barrier();
-                k_mpp_gemm_nt(ctx, {scratch.x_f16.get(), 0}, W, Y, M, N, K);
+                if (mpp_m16 && M <= 32u) k_mpp_gemm_nt_m16(ctx, {scratch.x_f16.get(), 0}, W, Y, M, N, K);
+                else k_mpp_gemm_nt(ctx, {scratch.x_f16.get(), 0}, W, Y, M, N, K);
             }
             return;
         }
@@ -468,6 +616,16 @@ void k_matmul(MetalContext& ctx, GPUScratch& scratch, GGMLType t,
     }
 }
 
+void k_gemv_m8_16r(MetalContext& ctx, GGMLType t,
+                   const MetalBufferView& X, const MetalBufferView& W,
+                   const MetalBufferView& Y, uint32_t M, uint32_t N, uint32_t K) {
+    auto& c = get_pso_cache(ctx);
+    void* pso = pso_quant(ctx, c.gemv_m8_16r, "gemv_m8_16r_", "", t);
+    GemvParams p{M, N, K};
+    MetalBufferView bufs[3] = {X, W, Y};
+    ctx.dispatch_grid_pso(pso, (N + 15u) / 16u, 1, 1, 128, 1, 1, bufs, 3, &p, sizeof(p), 3);
+}
+
 void k_gemv_gate_up_swiglu(MetalContext& ctx, GGMLType t,
                            const MetalBufferView& X, const MetalBufferView& W_gate,
                            const MetalBufferView& W_up, const MetalBufferView& Y_act,
@@ -631,6 +789,10 @@ void k_moe_down_slots_grouped_x(MetalContext& ctx, GGMLType t,
     ctx.dispatch_grid_pso(pso, gx, 1, 1, 256, 1, 1, bufs, 4, &p, sizeof(p), 4);
 }
 
+                             const MetalBufferView& W_up, const MetalBufferView& meta,
+    MetalBufferView bufs[5] = {X, W_gate, W_up, meta, Y_act};
+                               const MetalBufferView& W_up, const MetalBufferView& meta,
+    MetalBufferView bufs[5] = {X, W_gate, W_up, meta, Y_act};
 void k_moe_slots_reduce_weighted(MetalContext& ctx,
                                  const MetalBufferView& slots, const MetalBufferView& exp_weights,
                                  const MetalBufferView& Y,
@@ -640,6 +802,76 @@ void k_moe_slots_reduce_weighted(MetalContext& ctx,
     RouterParams p{n_embd, top_k, n_tokens};
     MetalBufferView bufs[3] = {slots, exp_weights, Y};
     ctx.dispatch_grid_pso(pso, (n_embd + 31u) / 32u, n_tokens, 1, 32, 1, 1, bufs, 3, &p, sizeof(p), 3);
+}
+
+void k_moe_iq3s_gate_up_swiglu(MetalContext& ctx,
+                               const MetalBufferView& X, const MetalBufferView& W_gate,
+                               const MetalBufferView& W_up, const MetalBufferView& exp_ids,
+                               const MetalBufferView& Y_act,
+                               uint32_t M, uint32_t N, uint32_t K, uint32_t top_k,
+                               uint32_t n_expert, uint32_t expert_stride_bytes) {
+    auto& c = get_pso_cache(ctx);
+    void* pso = pso_fixed(ctx, c.moe_iq3s_gu, "moe_iq3s_gu");
+    MoeGemvParams p{M, N, K, top_k, expert_stride_bytes, 0u};
+    uint32_t gx = (N + 7u) / 8u;   // one simdgroup owns two output rows
+    // n_uniq <= min(n_expert, M * top_k); threadgroups past meta[0] exit early.
+    uint32_t gy = std::min(n_expert, M * top_k);
+    MetalBufferView bufs[5] = {X, W_gate, W_up, exp_ids, Y_act};
+    ctx.dispatch_grid_pso(pso, gx, gy, 1, 128, 1, 1, bufs, 5, &p, sizeof(p), 5);
+}
+
+void k_moe_iq3s_down_weighted(MetalContext& ctx,
+                              const MetalBufferView& X, const MetalBufferView& W_down,
+                              const MetalBufferView& exp_ids, const MetalBufferView& exp_weights,
+                              const MetalBufferView& Y,
+                              uint32_t M, uint32_t N, uint32_t K, uint32_t top_k,
+                              uint32_t expert_stride_bytes) {
+    auto& c = get_pso_cache(ctx);
+    void* pso = pso_fixed(ctx, c.moe_iq3s_dn, "moe_iq3s_dn");
+    MoeGemvParams p{M, N, K, top_k, expert_stride_bytes, 0u};
+    uint32_t gx = (N + 3u) / 4u;   // one threadgroup owns four output rows
+    MetalBufferView bufs[5] = {X, W_down, exp_ids, exp_weights, Y};
+    ctx.dispatch_grid_pso(pso, gx, M, 1, 256, 1, 1, bufs, 5, &p, sizeof(p), 5);
+}
+
+namespace {
+struct MoeTileParams { uint32_t M, N, K, top_k, expert_stride_bytes; };
+}
+
+void k_moe_iq3s_gu_c16(MetalContext& ctx,
+                       const MetalBufferView& X, const MetalBufferView& W_gate,
+                       const MetalBufferView& W_up, const MetalBufferView& exp_ids,
+                       const MetalBufferView& Y_act,
+                       uint32_t M, uint32_t N, uint32_t K, uint32_t top_k,
+                       uint32_t expert_stride_bytes) {
+    auto& c = get_pso_cache(ctx);
+    void* pso = pso_fixed(ctx, c.moe_iq3s_gu_c16, "moe_iq3s_gu_c16");
+    MoeTileParams p{M, N, K, top_k, expert_stride_bytes};
+    MetalBufferView bufs[5] = {X, W_gate, W_up, exp_ids, Y_act};
+    ctx.dispatch_grid_pso(pso, (N + 15u) / 16u, M * top_k, 1, 128, 1, 1, bufs, 5, &p, sizeof(p), 5);
+}
+
+void k_moe_iq3s_dn_c16(MetalContext& ctx,
+                       const MetalBufferView& X, const MetalBufferView& W_down,
+                       const MetalBufferView& exp_ids, const MetalBufferView& exp_weights,
+                       const MetalBufferView& Y,
+                       uint32_t M, uint32_t N, uint32_t K, uint32_t top_k,
+                       uint32_t expert_stride_bytes) {
+    auto& c = get_pso_cache(ctx);
+    void* pso = pso_fixed(ctx, c.moe_iq3s_dn_c16, "moe_iq3s_dn_c16");
+    MoeTileParams p{M, N, K, top_k, expert_stride_bytes};
+    MetalBufferView bufs[5] = {X, W_down, exp_ids, exp_weights, Y};
+    ctx.dispatch_grid_pso(pso, (N + 15u) / 16u, M, 1, 128, 1, 1, bufs, 5, &p, sizeof(p), 5);
+}
+
+void k_moe_probe_stream(MetalContext& ctx, const MetalBufferView& W_gate, const MetalBufferView& W_up,
+                        const MetalBufferView& exp_ids, const MetalBufferView& out,
+                        uint32_t M, uint32_t N, uint32_t K, uint32_t top_k, uint32_t expert_stride_bytes) {
+    auto& c = get_pso_cache(ctx);
+    void* pso = pso_fixed(ctx, c.moe_probe_stream, "moe_probe_stream");
+    MoeTileParams p{M, N, K, top_k, expert_stride_bytes};
+    MetalBufferView bufs[4] = {W_gate, W_up, exp_ids, out};
+    ctx.dispatch_grid_pso(pso, (N + 15u) / 16u, M * top_k, 1, 128, 1, 1, bufs, 4, &p, sizeof(p), 4);
 }
 
 void k_gather_embd(MetalContext& ctx, GGMLType t,
@@ -901,6 +1133,33 @@ void k_gdn_conv1d_silu_l2norm_fused(MetalContext& ctx, const MetalBufferView& qk
     ctx.dispatch_grid_pso(pso, n_heads_tot, 1, 1, head_k_dim, 1, 1, bufs, 7, &p, sizeof(p), 7);
 }
 
+void k_gdn_conv1d_silu_l2norm_fused_tree(MetalContext& ctx, const MetalBufferView& qkv_in,
+                                         const MetalBufferView& conv_w, const MetalBufferView& conv_state,
+                                         const MetalBufferView& q_out, const MetalBufferView& k_out,
+                                         const MetalBufferView& v_out,
+                                         const MetalBufferView& parent, const MetalBufferView& depth,
+                                         uint32_t conv_dim, uint32_t n_tokens, uint32_t d_conv,
+                                         uint32_t head_k_dim, uint32_t num_k_heads,
+                                         uint32_t head_v_dim, uint32_t num_v_heads,
+                                         float eps, uint32_t qkv_stride) {
+    if (head_k_dim != head_v_dim || head_k_dim > 256u || (head_k_dim & 31u) != 0u) {
+        throw std::invalid_argument("k_gdn_conv1d_silu_l2norm_fused_tree: head_k_dim must equal head_v_dim, "
+                                    "be a multiple of 32 and at most 256");
+    }
+    if (n_tokens > 16u) throw std::invalid_argument("k_gdn_conv1d_silu_l2norm_fused_tree: at most 16 verify rows");
+    auto& c = get_pso_cache(ctx);
+    void* pso = pso_fixed(ctx, c.gdn_conv1d_silu_l2norm_fused_tree, "gdn_conv1d_silu_l2norm_fused_tree");
+    uint32_t key_dim = head_k_dim * num_k_heads;
+    uint32_t val_dim = head_v_dim * num_v_heads;
+    uint32_t stride = qkv_stride ? qkv_stride : conv_dim;
+    // save_ckpt is unused by the tree kernel (state_rows replaces the ckpt chain).
+    GDNConvParams p{conv_dim, stride, n_tokens, d_conv, key_dim, val_dim, head_k_dim, num_k_heads,
+                    head_v_dim, num_v_heads, 0u, eps, 0u};
+    MetalBufferView bufs[8] = {qkv_in, conv_w, conv_state, q_out, k_out, v_out, parent, depth};
+    uint32_t n_heads_tot = 2u * num_k_heads + num_v_heads;
+    ctx.dispatch_grid_pso(pso, n_heads_tot, 1, 1, head_k_dim, 1, 1, bufs, 8, &p, sizeof(p), 8);
+}
+
 void k_gdn_gates(MetalContext& ctx, const MetalBufferView& ba, const MetalBufferView& dt_bias,
                  const MetalBufferView& ssm_a, const MetalBufferView& beta_out, const MetalBufferView& g_out,
                  uint32_t num_v_heads, uint32_t n_tokens) {
@@ -941,6 +1200,51 @@ void k_gdn_recurrent_step_fused(MetalContext& ctx, const MetalBufferView& q, con
     MetalBufferView ckpt_view = do_ckpt ? *state_ckpt : state;
     MetalBufferView bufs[11] = {q, k, v, ba, dt_bias, ssm_a, ssm_norm, z, state, out_norm, ckpt_view};
     ctx.dispatch_grid_pso(pso, H_v, 1, 1, 4u * S_v, 1, 1, bufs, 11, &p, sizeof(p), 11);
+}
+
+void k_gdn_recurrent_step_fused_r16(MetalContext& ctx, const MetalBufferView& q, const MetalBufferView& k,
+                                    const MetalBufferView& v, const MetalBufferView& ba,
+                                    const MetalBufferView& dt_bias, const MetalBufferView& ssm_a,
+                                    const MetalBufferView& ssm_norm, const MetalBufferView& z,
+                                    const MetalBufferView& state, const MetalBufferView& out_norm,
+                                    uint32_t S_v, uint32_t H_k, uint32_t H_v, uint32_t n_tokens, float eps,
+                                    const MetalBufferView* state_ckpt, bool save_ckpt,
+                                    uint32_t z_stride, uint32_t z_offset) {
+    auto& c = get_pso_cache(ctx);
+    void* pso = pso_fixed(ctx, c.gdn_recurrent_step_fused_r16, "gdn_recurrent_step_fused_r16");
+    uint32_t do_ckpt = (save_ckpt && state_ckpt && state_ckpt->buf) ? 1u : 0u;
+    uint32_t zs = z_stride ? z_stride : (H_v * S_v);
+    GDNFusedStepParams p{S_v, H_k, H_v, n_tokens, zs, z_offset, do_ckpt,
+                         1.0f / std::sqrt(static_cast<float>(S_v)), eps};
+    MetalBufferView ckpt_view = do_ckpt ? *state_ckpt : state;
+    MetalBufferView bufs[11] = {q, k, v, ba, dt_bias, ssm_a, ssm_norm, z, state, out_norm, ckpt_view};
+    ctx.dispatch_grid_pso(pso, H_v, 1, 1, 4u * S_v, 1, 1, bufs, 11, &p, sizeof(p), 11);
+}
+
+void k_gdn_recurrent_step_fused_tree(MetalContext& ctx, const MetalBufferView& q, const MetalBufferView& k,
+                                     const MetalBufferView& v, const MetalBufferView& ba,
+                                     const MetalBufferView& dt_bias, const MetalBufferView& ssm_a,
+                                     const MetalBufferView& ssm_norm, const MetalBufferView& z,
+                                     const MetalBufferView& state, const MetalBufferView& out_norm,
+                                     const MetalBufferView& state_rows,
+                                     const MetalBufferView& parent, const MetalBufferView& depth,
+                                     uint32_t S_v, uint32_t H_k, uint32_t H_v, uint32_t n_tokens,
+                                     float eps, uint32_t z_stride, uint32_t z_offset) {
+    if (S_v != 128u) throw std::invalid_argument("k_gdn_recurrent_step_fused_tree: S_v must be 128");
+    if (n_tokens > 16u) throw std::invalid_argument("k_gdn_recurrent_step_fused_tree: at most 16 verify rows");
+    if (!state_rows.buf || state_rows.buf->length - state_rows.offset <
+            size_t(n_tokens) * H_v * S_v * S_v * sizeof(float)) {
+        throw std::invalid_argument("k_gdn_recurrent_step_fused_tree: state_rows must hold "
+                                    "T * H_v * S_v * S_v floats");
+    }
+    auto& c = get_pso_cache(ctx);
+    void* pso = pso_fixed(ctx, c.gdn_recurrent_step_fused_tree, "gdn_recurrent_step_fused_tree");
+    uint32_t zs = z_stride ? z_stride : (H_v * S_v);
+    GDNFusedStepParams p{S_v, H_k, H_v, n_tokens, zs, z_offset, 0u,
+                         1.0f / std::sqrt(static_cast<float>(S_v)), eps, 0u};
+    MetalBufferView bufs[13] = {q, k, v, ba, dt_bias, ssm_a, ssm_norm, z, state, out_norm,
+                                state_rows, parent, depth};
+    ctx.dispatch_grid_pso(pso, H_v, 1, 1, 4u * S_v, 1, 1, bufs, 13, &p, sizeof(p), 13);
 }
 
 void k_gdn_norm_sigmoid_gate(MetalContext& ctx, const MetalBufferView& x, const MetalBufferView& w,
@@ -1022,6 +1326,26 @@ void k_qsa_indexer_and_select(MetalContext& ctx, const MetalBufferView& idx_k_ra
             void* pso_sel = pso_fixed(ctx, c.qsa_idx_select_cells, "qsa_idx_select_cells");
             ctx.dispatch_grid_pso(pso_sel, (n_tokens + 31u) / 32u, 1, 1, 32, 1, 1, selbufs, 3, &p, sizeof(p), 3);
         }
+    }
+}
+
+void k_qsa_flash_attn_gate_tree(MetalContext& ctx, const MetalBufferView& q, const MetalBufferView& gate,
+                                const MetalBufferView& kv_k, const MetalBufferView& kv_v,
+                                const MetalBufferView& sel_cells, const MetalBufferView& sel_cnt,
+                                const MetalBufferView& out, const MetalBufferView& parent,
+                                uint32_t head_dim, uint32_t n_head, uint32_t n_head_kv,
+                                uint32_t n_tokens, uint32_t kv_start, uint32_t n_kv,
+                                uint32_t n_sel_max, bool use_sparse, float kq_scale) {
+    if (n_tokens > 16u) throw std::invalid_argument("k_qsa_flash_attn_gate_tree: at most 16 verify rows");
+    auto& c = get_pso_cache(ctx);
+    QSAAttnParams p{head_dim, n_head, n_head_kv, n_tokens, kv_start, n_kv, n_sel_max, use_sparse ? 1u : 0u, kq_scale};
+    MetalBufferView bufs[8] = {q, gate, kv_k, kv_v, sel_cells, sel_cnt, out, parent};
+    if (head_dim == 256u && n_kv >= 64u) {
+        void* pso = pso_fixed(ctx, c.qsa_flash_attn_gate_hd256_4sg_tree, "qsa_flash_attn_gate_tree_hd256_4sg");
+        ctx.dispatch_grid_pso(pso, n_head, n_tokens, 1, 128, 1, 1, bufs, 8, &p, sizeof(p), 8);
+    } else {
+        void* pso = pso_fixed(ctx, c.qsa_flash_attn_gate_tree, "qsa_flash_attn_gate_tree");
+        ctx.dispatch_grid_pso(pso, n_head, n_tokens, 1, 32, 1, 1, bufs, 8, &p, sizeof(p), 8);
     }
 }
 

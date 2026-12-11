@@ -859,6 +859,142 @@ kernel void gdn_conv1d_silu_l2norm_fused(
     for (uint i = 0; i < state_cols; ++i) srow[i] = nh[i];
 }
 
+// The raw qkv token at `steps` positions before `row` along the tree path:
+// 0 is the row itself, 1 its parent, ... Positions before the anchor (steps >
+// depth) read the incoming conv_state, whose slot 2 holds the most recent token.
+inline float tree_conv_tap(const device float* qkv_in, const device float* srow,
+                           const device int32_t* parent, int32_t row, int32_t d_row,
+                           int32_t steps, uint32_t stride, uint32_t ch, uint32_t state_cols) {
+    if (steps > d_row) {
+        return srow[uint(int32_t(state_cols) + d_row - steps)];
+    }
+    int32_t a = row;
+    for (int32_t s = 0; s < steps; ++s) a = parent[a];
+    return qkv_in[size_t(a) * stride + ch];
+}
+
+// Tree verify: same math as gdn_conv1d_silu_l2norm_fused, but each row's
+// d_conv window follows the row's own ancestor path instead of the previous
+// row. `parent`/`depth` are int32 [T]: parent[r] = parent row (-1 only for the
+// anchor, row 0), depth[r] = depth[parent[r]] + 1. Rows must be topologically
+// ordered (parent[r] < r), so ascending r visits a parent before its children;
+// row r then sits at absolute position anchor_pos + depth[r]. The window of row
+// r is its ancestors at relative depths depth[r]-1, depth[r]-2, ... (relative
+// depth < 0 reads the incoming conv_state). The stream conv_state is advanced
+// along the deepest row's path (max depth, ties -> largest index), which is
+// exactly the linear result when the tree is a chain. No ckpt here: the
+// recurrent tree kernel's per-row state store replaces it.
+kernel void gdn_conv1d_silu_l2norm_fused_tree(
+    const device float* qkv_in     [[buffer(0)]], // [qkv_stride, T] (one row per verify row)
+    const device float* conv_w     [[buffer(1)]], // [d_conv, conv_dim]
+    device float* conv_state       [[buffer(2)]], // [d_conv - 1, conv_dim] (ch-major)
+    device float* q_out            [[buffer(3)]], // [head_k_dim, num_k_heads, T]
+    device float* k_out            [[buffer(4)]], // [head_k_dim, num_k_heads, T]
+    device float* v_out            [[buffer(5)]], // [head_v_dim, num_v_heads, T]
+    const device int32_t* parent   [[buffer(6)]], // [T]
+    const device int32_t* depth    [[buffer(7)]], // [T]
+    constant GDNConvParams& p      [[buffer(8)]],
+    uint  h                        [[threadgroup_position_in_grid]],
+    uint  tid                      [[thread_index_in_threadgroup]])
+{
+    uint hd = p.head_k_dim;
+    uint ch = h * hd + tid;
+    if (ch >= p.conv_dim || tid >= hd) return;
+
+    uint state_cols = p.d_conv - 1u;
+    device float* srow = conv_state + size_t(ch) * state_cols;
+    const device float* wrow = conv_w + size_t(ch) * p.d_conv;
+    bool is_qk = (h < 2u * p.num_k_heads);
+    threadgroup float sbuf[8];
+    const uint stride = p.qkv_stride;
+
+    // d_conv == 4 (the model's shape): the window lives in registers, as in the
+    // linear kernel. A row that continues the previous row's path - every row of
+    // a chain - then costs one qkv read; only rows that jump to another branch
+    // walk the parent chain.
+    if (p.d_conv == 4u) {
+        float w0 = wrow[0], w1 = wrow[1], w2 = wrow[2], w3 = wrow[3];
+        float s0 = srow[0], s1 = srow[1], s2 = srow[2];
+        int32_t prev = -1; // the registers hold the state before row 0
+        for (uint r = 0; r < p.n_tokens; ++r) {
+            int32_t d_r = depth[r];
+            float x3 = qkv_in[size_t(r) * stride + ch];
+            float x0, x1, x2;
+            if (parent[r] == prev) {
+                x0 = s0; x1 = s1; x2 = s2;
+            } else {
+                x0 = tree_conv_tap(qkv_in, srow, parent, int32_t(r), d_r, 3, stride, ch, state_cols);
+                x1 = tree_conv_tap(qkv_in, srow, parent, int32_t(r), d_r, 2, stride, ch, state_cols);
+                x2 = tree_conv_tap(qkv_in, srow, parent, int32_t(r), d_r, 1, stride, ch, state_cols);
+            }
+            s0 = x1; s1 = x2; s2 = x3;
+            prev = int32_t(r);
+
+            float acc = fma(w0, x0, fma(w1, x1, fma(w2, x2, w3 * x3)));
+            float val = acc / (1.0f + exp(-acc));
+            if (is_qk) {
+                float psum = simd_sum(val * val);
+                if ((tid & 31u) == 0) sbuf[tid >> 5] = psum;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float tot = 0.0f;
+                uint nsg = (hd + 31u) >> 5;
+                for (uint s = 0; s < nsg; ++s) tot += sbuf[s];
+                val *= (1.0f / max(sqrt(tot), p.eps));
+            }
+            if (ch < p.key_dim) {
+                q_out[size_t(r) * p.key_dim + ch] = val;
+            } else if (ch < 2u * p.key_dim) {
+                k_out[size_t(r) * p.key_dim + (ch - p.key_dim)] = val;
+            } else {
+                v_out[size_t(r) * p.value_dim + (ch - 2u * p.key_dim)] = val;
+            }
+        }
+    } else {
+        float w[8];
+        for (uint k = 0; k < p.d_conv && k < 8u; ++k) w[k] = wrow[k];
+        for (uint r = 0; r < p.n_tokens; ++r) {
+            int32_t d_r = depth[r];
+            float acc = 0.0f;
+            for (uint k = 0; k < p.d_conv; ++k) {
+                float xv = tree_conv_tap(qkv_in, srow, parent, int32_t(r), d_r,
+                                         int32_t(p.d_conv - 1u - k), stride, ch, state_cols);
+                acc = fma(w[k], xv, acc);
+            }
+            float val = acc / (1.0f + exp(-acc));
+            if (is_qk) {
+                float psum = simd_sum(val * val);
+                if ((tid & 31u) == 0) sbuf[tid >> 5] = psum;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                float tot = 0.0f;
+                uint nsg = (hd + 31u) >> 5;
+                for (uint s = 0; s < nsg; ++s) tot += sbuf[s];
+                val *= (1.0f / max(sqrt(tot), p.eps));
+            }
+            if (ch < p.key_dim) {
+                q_out[size_t(r) * p.key_dim + ch] = val;
+            } else if (ch < 2u * p.key_dim) {
+                k_out[size_t(r) * p.key_dim + (ch - p.key_dim)] = val;
+            } else {
+                v_out[size_t(r) * p.value_dim + (ch - 2u * p.key_dim)] = val;
+            }
+        }
+    }
+
+    // Advance the stream conv_state to the last state_cols positions of the
+    // deepest row's path.
+    uint fin = 0;
+    for (uint r = 1; r < p.n_tokens; ++r) {
+        if (depth[r] >= depth[fin]) fin = r;
+    }
+    int32_t dmax = depth[fin];
+    float nh[8];
+    for (uint i = 0; i < state_cols; ++i) {
+        nh[i] = tree_conv_tap(qkv_in, srow, parent, int32_t(fin), dmax,
+                              int32_t(state_cols - 1u - i), stride, ch, state_cols);
+    }
+    for (uint i = 0; i < state_cols; ++i) srow[i] = nh[i];
+}
+
 kernel void gdn_l2_norm_heads(
     device float* data       [[buffer(0)]], // [head_dim, n_heads, T]
     constant uint4& p        [[buffer(1)]], // x=head_dim, y=n_heads, z=n_tokens, w=bitcast(eps)
@@ -1214,6 +1350,328 @@ kernel void gdn_recurrent_step_fused(
     for (uint u = 0; u < n4; ++u) {
         uint col = (u * 4u + sub) * 4u;
         *(device float4*)(s_row + col) = sr[u];
+    }
+}
+
+// The 16-row GDN decode scan: one threadgroup per value head, the state in
+// registers, and the next row's q/k prefetched into the other half of the
+// threadgroup buffers while this row runs. Only one threadgroup barrier per
+// row: the output RMS is reduced across the 512 threads (each of the 128
+// outputs is replicated across four sub-lanes, so the sum counts it four
+// times) into a double-buffered table, and that same barrier publishes the
+// prefetch. Used for decode widths up to 16 rows, which the 4-barrier kernel
+// (and its threadgroup round trip through tg_out) pays for every row.
+kernel void gdn_recurrent_step_fused_r16(
+    const device float* q        [[buffer(0)]], // [S_v, H_k, T]
+    const device float* k        [[buffer(1)]], // [S_v, H_k, T]
+    const device float* v        [[buffer(2)]], // [S_v, H_v, T]
+    const device float* ba       [[buffer(3)]], // [2 * H_v, T]
+    const device float* dt_bias  [[buffer(4)]], // [H_v]
+    const device float* ssm_a    [[buffer(5)]], // [H_v]
+    const device float* ssm_norm [[buffer(6)]], // [S_v]
+    const device float* z        [[buffer(7)]], // [S_v, H_v, T]
+    device float* state          [[buffer(8)]], // [S_v, S_v, H_v]
+    device float* out_norm       [[buffer(9)]], // [S_v, H_v, T]
+    device float* ckpt_state     [[buffer(10)]],// [MAX_CKPT, S_v, S_v, H_v]
+    constant GDNFusedStepParams& p [[buffer(11)]],
+    uint hv                      [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]])
+{
+    if (p.S_v != 128u) return;
+    uint j   = tid >> 2;
+    uint sub = tid & 3u;
+    if (hv >= p.H_v || j >= 128u) return;
+
+    uint hk = hv % p.H_k;
+    device float* s_row = state + (size_t(hv) * 128u + j) * 128u;
+
+    threadgroup float4 tq[2][32];
+    threadgroup float4 tk[2][32];
+    threadgroup float red[2][16];
+
+    float dt_b = dt_bias[hv];
+    float sa_v = ssm_a[hv];
+
+    float4 s0 = *(const device float4*)(s_row + (0u  + sub) * 4u);
+    float4 s1 = *(const device float4*)(s_row + (4u  + sub) * 4u);
+    float4 s2 = *(const device float4*)(s_row + (8u  + sub) * 4u);
+    float4 s3 = *(const device float4*)(s_row + (12u + sub) * 4u);
+    float4 s4 = *(const device float4*)(s_row + (16u + sub) * 4u);
+    float4 s5 = *(const device float4*)(s_row + (20u + sub) * 4u);
+    float4 s6 = *(const device float4*)(s_row + (24u + sub) * 4u);
+    float4 s7 = *(const device float4*)(s_row + (28u + sub) * 4u);
+
+    const uint sg   = tid >> 5;
+    const uint lane = tid & 31u;
+
+    if (tid < 32u && p.n_tokens > 0u) {
+        tk[0][tid] = ((const device float4*)(k + (size_t(0) * p.H_k + hk) * 128u))[tid];
+        tq[0][tid] = ((const device float4*)(q + (size_t(0) * p.H_k + hk) * 128u))[tid] * p.scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint t = 0; t < p.n_tokens; ++t) {
+        const uint cur = t & 1u;
+        const uint nxt = cur ^ 1u;
+        if (tid < 32u && (t + 1u) < p.n_tokens) {
+            const uint tn = t + 1u;
+            tk[nxt][tid] = ((const device float4*)(k + (size_t(tn) * p.H_k + hk) * 128u))[tid];
+            tq[nxt][tid] = ((const device float4*)(q + (size_t(tn) * p.H_k + hk) * 128u))[tid] * p.scale;
+        }
+
+        const device float* vt = v + (size_t(t) * p.H_v + hv) * 128u;
+        float v_j   = vt[j];
+        float b_raw = ba[size_t(t) * (2u * p.H_v) + hv];
+        float a_raw = ba[size_t(t) * (2u * p.H_v) + p.H_v + hv];
+        float b_val = 1.0f / (1.0f + exp(-b_raw));
+        float ab    = a_raw + dt_b;
+        float sp    = (ab > 20.0f) ? ab : log(1.0f + exp(ab));
+        float decay = exp(sp * sa_v);
+
+        s0 *= decay; s1 *= decay; s2 *= decay; s3 *= decay;
+        s4 *= decay; s5 *= decay; s6 *= decay; s7 *= decay;
+        float4 k0 = tk[cur][0u + sub],  k1 = tk[cur][4u + sub];
+        float4 k2 = tk[cur][8u + sub],  k3 = tk[cur][12u + sub];
+        float4 k4 = tk[cur][16u + sub], k5 = tk[cur][20u + sub];
+        float4 k6 = tk[cur][24u + sub], k7 = tk[cur][28u + sub];
+        float dot_sk = (dot(s0, k0) + dot(s1, k1) + dot(s2, k2) + dot(s3, k3))
+                     + (dot(s4, k4) + dot(s5, k5) + dot(s6, k6) + dot(s7, k7));
+        dot_sk += simd_shuffle_xor(dot_sk, 1);
+        dot_sk += simd_shuffle_xor(dot_sk, 2);
+
+        float delta_j = (v_j - dot_sk) * b_val;
+        float4 dv = float4(delta_j);
+        s0 = fma(k0, dv, s0); s1 = fma(k1, dv, s1); s2 = fma(k2, dv, s2); s3 = fma(k3, dv, s3);
+        s4 = fma(k4, dv, s4); s5 = fma(k5, dv, s5); s6 = fma(k6, dv, s6); s7 = fma(k7, dv, s7);
+
+        float4 q0 = tq[cur][0u + sub],  q1 = tq[cur][4u + sub];
+        float4 q2 = tq[cur][8u + sub],  q3 = tq[cur][12u + sub];
+        float4 q4 = tq[cur][16u + sub], q5 = tq[cur][20u + sub];
+        float4 q6 = tq[cur][24u + sub], q7 = tq[cur][28u + sub];
+        float out_j = (dot(s0, q0) + dot(s1, q1) + dot(s2, q2) + dot(s3, q3))
+                    + (dot(s4, q4) + dot(s5, q5) + dot(s6, q6) + dot(s7, q7));
+        out_j += simd_shuffle_xor(out_j, 1);
+        out_j += simd_shuffle_xor(out_j, 2);
+
+        // Each of the 128 outputs is replicated across four sub-lanes, so the
+        // 512-thread sum counts every output four times.
+        float psum = simd_sum(out_j * out_j);
+        if (lane == 0u) red[cur][sg] = psum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = 0.0f;
+        for (uint g = 0; g < 16u; ++g) tot += red[cur][g];
+
+        if (sub == 0u) {
+            size_t out_off = (size_t(t) * p.H_v + hv) * 128u + j;
+            size_t z_off   = size_t(t) * p.z_stride + p.z_offset + size_t(hv) * 128u + j;
+            float inv = rsqrt(tot * 0.25f / 128.0f + p.eps);
+            float normed = out_j * inv * ssm_norm[j];
+            float sgv = 1.0f / (1.0f + exp(-z[z_off]));
+            out_norm[out_off] = normed * sgv;
+        }
+
+        if (p.save_ckpt != 0u && (t + 1u) < p.n_tokens) {
+            device float* cs_row = ckpt_state + size_t(t) * size_t(p.H_v) * 128u * 128u
+                                              + (size_t(hv) * 128u + j) * 128u;
+            *(device float4*)(cs_row + (0u  + sub) * 4u) = s0;
+            *(device float4*)(cs_row + (4u  + sub) * 4u) = s1;
+            *(device float4*)(cs_row + (8u  + sub) * 4u) = s2;
+            *(device float4*)(cs_row + (12u + sub) * 4u) = s3;
+            *(device float4*)(cs_row + (16u + sub) * 4u) = s4;
+            *(device float4*)(cs_row + (20u + sub) * 4u) = s5;
+            *(device float4*)(cs_row + (24u + sub) * 4u) = s6;
+            *(device float4*)(cs_row + (28u + sub) * 4u) = s7;
+        }
+    }
+
+    *(device float4*)(s_row + (0u  + sub) * 4u) = s0;
+    *(device float4*)(s_row + (4u  + sub) * 4u) = s1;
+    *(device float4*)(s_row + (8u  + sub) * 4u) = s2;
+    *(device float4*)(s_row + (12u + sub) * 4u) = s3;
+    *(device float4*)(s_row + (16u + sub) * 4u) = s4;
+    *(device float4*)(s_row + (20u + sub) * 4u) = s5;
+    *(device float4*)(s_row + (24u + sub) * 4u) = s6;
+    *(device float4*)(s_row + (28u + sub) * 4u) = s7;
+}
+
+// Tree verify: same per-row math as gdn_recurrent_step_fused_r16, but a row's
+// GDN state starts from its parent row's post-row state instead of the previous
+// row's. Rows are visited in ascending index order, which the contract makes
+// topological (parent[r] < r, parent[0] = -1), so every parent's post state is
+// already known. Only rows with a non-adjacent child are snapshotted into
+// `state_rows`; a row whose parent is the row just processed keeps the state in
+// registers, so a chain does no snapshot traffic at all and reproduces the
+// linear kernel bit-for-bit. The stream `state` is written from the registers of
+// the deepest row (max depth, ties -> largest index) - the last row of a chain -
+// so a tree host must copy its accepted leaf's row into `state` afterwards.
+// `state_rows` is scratch of T * H_v * S_v * S_v floats, [T][H_v][S_v][S_v].
+kernel void gdn_recurrent_step_fused_tree(
+    const device float* q        [[buffer(0)]], // [S_v, H_k, T]
+    const device float* k        [[buffer(1)]], // [S_v, H_k, T]
+    const device float* v        [[buffer(2)]], // [S_v, H_v, T]
+    const device float* ba       [[buffer(3)]], // [2 * H_v, T]
+    const device float* dt_bias  [[buffer(4)]], // [H_v]
+    const device float* ssm_a    [[buffer(5)]], // [H_v]
+    const device float* ssm_norm [[buffer(6)]], // [S_v]
+    const device float* z        [[buffer(7)]], // [S_v, H_v, T]
+    device float* state          [[buffer(8)]], // [S_v, S_v, H_v]
+    device float* out_norm       [[buffer(9)]], // [S_v, H_v, T]
+    device float* state_rows     [[buffer(10)]], // [T, S_v, S_v, H_v]
+    const device int32_t* parent [[buffer(11)]], // [T]
+    const device int32_t* depth  [[buffer(12)]], // [T]
+    constant GDNFusedStepParams& p [[buffer(13)]],
+    uint hv                      [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]])
+{
+    if (p.S_v != 128u) return;
+    uint j   = tid >> 2;
+    uint sub = tid & 3u;
+    if (hv >= p.H_v || j >= 128u) return;
+
+    uint hk = hv % p.H_k;
+    device float* s_row = state + (size_t(hv) * 128u + j) * 128u;
+
+    threadgroup float4 tq[2][32];
+    threadgroup float4 tk[2][32];
+    threadgroup float red[2][16];
+    threadgroup uint32_t tg_save[16];
+
+    // Snapshot only rows a non-adjacent child will reload.
+    if (tid < 16u) {
+        uint32_t need = 0u;
+        for (uint c = 0; c < p.n_tokens; ++c) {
+            if (parent[c] == int32_t(tid) && c != tid + 1u) need = 1u;
+        }
+        tg_save[tid] = need;
+    }
+
+    float dt_b = dt_bias[hv];
+    float sa_v = ssm_a[hv];
+
+    float4 s0 = *(const device float4*)(s_row + (0u  + sub) * 4u);
+    float4 s1 = *(const device float4*)(s_row + (4u  + sub) * 4u);
+    float4 s2 = *(const device float4*)(s_row + (8u  + sub) * 4u);
+    float4 s3 = *(const device float4*)(s_row + (12u + sub) * 4u);
+    float4 s4 = *(const device float4*)(s_row + (16u + sub) * 4u);
+    float4 s5 = *(const device float4*)(s_row + (20u + sub) * 4u);
+    float4 s6 = *(const device float4*)(s_row + (24u + sub) * 4u);
+    float4 s7 = *(const device float4*)(s_row + (28u + sub) * 4u);
+
+    const uint sg   = tid >> 5;
+    const uint lane = tid & 31u;
+
+    uint fin = 0u;
+    for (uint r = 1u; r < p.n_tokens; ++r) {
+        if (depth[r] >= depth[fin]) fin = r;
+    }
+
+    if (tid < 32u && p.n_tokens > 0u) {
+        tk[0][tid] = ((const device float4*)(k + (size_t(0) * p.H_k + hk) * 128u))[tid];
+        tq[0][tid] = ((const device float4*)(q + (size_t(0) * p.H_k + hk) * 128u))[tid] * p.scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    int32_t prev = -2; // no row processed yet (rows are >= 0, parents are >= -1)
+    for (uint r = 0; r < p.n_tokens; ++r) {
+        const uint cur = r & 1u;
+        const uint nxt = cur ^ 1u;
+        if (tid < 32u && (r + 1u) < p.n_tokens) {
+            const uint rn = r + 1u;
+            tk[nxt][tid] = ((const device float4*)(k + (size_t(rn) * p.H_k + hk) * 128u))[tid];
+            tq[nxt][tid] = ((const device float4*)(q + (size_t(rn) * p.H_k + hk) * 128u))[tid] * p.scale;
+        }
+
+        // Start this row from its parent's post-row state. Row 0 already holds
+        // the incoming stream state; the registers still hold the parent's post
+        // state when the parent is the row just processed.
+        int32_t par = parent[r];
+        if (par >= 0 && par != prev) {
+            device const float* src = state_rows + ((size_t(par) * p.H_v + hv) * 128u + j) * 128u;
+            s0 = *(const device float4*)(src + (0u  + sub) * 4u);
+            s1 = *(const device float4*)(src + (4u  + sub) * 4u);
+            s2 = *(const device float4*)(src + (8u  + sub) * 4u);
+            s3 = *(const device float4*)(src + (12u + sub) * 4u);
+            s4 = *(const device float4*)(src + (16u + sub) * 4u);
+            s5 = *(const device float4*)(src + (20u + sub) * 4u);
+            s6 = *(const device float4*)(src + (24u + sub) * 4u);
+            s7 = *(const device float4*)(src + (28u + sub) * 4u);
+        }
+
+        const device float* vt = v + (size_t(r) * p.H_v + hv) * 128u;
+        float v_j   = vt[j];
+        float b_raw = ba[size_t(r) * (2u * p.H_v) + hv];
+        float a_raw = ba[size_t(r) * (2u * p.H_v) + p.H_v + hv];
+        float b_val = 1.0f / (1.0f + exp(-b_raw));
+        float ab    = a_raw + dt_b;
+        float sp    = (ab > 20.0f) ? ab : log(1.0f + exp(ab));
+        float decay = exp(sp * sa_v);
+
+        s0 *= decay; s1 *= decay; s2 *= decay; s3 *= decay;
+        s4 *= decay; s5 *= decay; s6 *= decay; s7 *= decay;
+        float4 k0 = tk[cur][0u + sub],  k1 = tk[cur][4u + sub];
+        float4 k2 = tk[cur][8u + sub],  k3 = tk[cur][12u + sub];
+        float4 k4 = tk[cur][16u + sub], k5 = tk[cur][20u + sub];
+        float4 k6 = tk[cur][24u + sub], k7 = tk[cur][28u + sub];
+        float dot_sk = (dot(s0, k0) + dot(s1, k1) + dot(s2, k2) + dot(s3, k3))
+                     + (dot(s4, k4) + dot(s5, k5) + dot(s6, k6) + dot(s7, k7));
+        dot_sk += simd_shuffle_xor(dot_sk, 1);
+        dot_sk += simd_shuffle_xor(dot_sk, 2);
+
+        float delta_j = (v_j - dot_sk) * b_val;
+        float4 dv = float4(delta_j);
+        s0 = fma(k0, dv, s0); s1 = fma(k1, dv, s1); s2 = fma(k2, dv, s2); s3 = fma(k3, dv, s3);
+        s4 = fma(k4, dv, s4); s5 = fma(k5, dv, s5); s6 = fma(k6, dv, s6); s7 = fma(k7, dv, s7);
+
+        float4 q0 = tq[cur][0u + sub],  q1 = tq[cur][4u + sub];
+        float4 q2 = tq[cur][8u + sub],  q3 = tq[cur][12u + sub];
+        float4 q4 = tq[cur][16u + sub], q5 = tq[cur][20u + sub];
+        float4 q6 = tq[cur][24u + sub], q7 = tq[cur][28u + sub];
+        float out_j = (dot(s0, q0) + dot(s1, q1) + dot(s2, q2) + dot(s3, q3))
+                    + (dot(s4, q4) + dot(s5, q5) + dot(s6, q6) + dot(s7, q7));
+        out_j += simd_shuffle_xor(out_j, 1);
+        out_j += simd_shuffle_xor(out_j, 2);
+
+        float psum = simd_sum(out_j * out_j);
+        if (lane == 0u) red[cur][sg] = psum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot = 0.0f;
+        for (uint g = 0; g < 16u; ++g) tot += red[cur][g];
+
+        if (sub == 0u) {
+            size_t out_off = (size_t(r) * p.H_v + hv) * 128u + j;
+            size_t z_off   = size_t(r) * p.z_stride + p.z_offset + size_t(hv) * 128u + j;
+            float inv = rsqrt(tot * 0.25f / 128.0f + p.eps);
+            float normed = out_j * inv * ssm_norm[j];
+            float sgv = 1.0f / (1.0f + exp(-z[z_off]));
+            out_norm[out_off] = normed * sgv;
+        }
+
+        if (tg_save[r] != 0u) {
+            device float* dst = state_rows + ((size_t(r) * p.H_v + hv) * 128u + j) * 128u;
+            *(device float4*)(dst + (0u  + sub) * 4u) = s0;
+            *(device float4*)(dst + (4u  + sub) * 4u) = s1;
+            *(device float4*)(dst + (8u  + sub) * 4u) = s2;
+            *(device float4*)(dst + (12u + sub) * 4u) = s3;
+            *(device float4*)(dst + (16u + sub) * 4u) = s4;
+            *(device float4*)(dst + (20u + sub) * 4u) = s5;
+            *(device float4*)(dst + (24u + sub) * 4u) = s6;
+            *(device float4*)(dst + (28u + sub) * 4u) = s7;
+        }
+        if (r == fin) {
+            *(device float4*)(s_row + (0u  + sub) * 4u) = s0;
+            *(device float4*)(s_row + (4u  + sub) * 4u) = s1;
+            *(device float4*)(s_row + (8u  + sub) * 4u) = s2;
+            *(device float4*)(s_row + (12u + sub) * 4u) = s3;
+            *(device float4*)(s_row + (16u + sub) * 4u) = s4;
+            *(device float4*)(s_row + (20u + sub) * 4u) = s5;
+            *(device float4*)(s_row + (24u + sub) * 4u) = s6;
+            *(device float4*)(s_row + (28u + sub) * 4u) = s7;
+        }
+        prev = int32_t(r);
+
+        if (r + 1u < p.n_tokens) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 }
 
@@ -1800,6 +2258,266 @@ kernel void qsa_flash_attn_gate_hd256_4sg(
         ov0 = fma(float4(p_val), float4(vp4[0]), ov0 * alpha);
         ov1 = fma(float4(p_val), float4(vp4[1]), ov1 * alpha);
         m_max = m_new;
+    }
+
+    threadgroup float tg_m[4];
+    threadgroup float tg_l[4];
+    threadgroup float4 tg_o0[4][32];
+    threadgroup float4 tg_o1[4][32];
+    if (lane == 0) {
+        tg_m[sgid] = m_max;
+        tg_l[sgid] = l_sum;
+    }
+    tg_o0[sgid][lane] = ov0;
+    tg_o1[sgid][lane] = ov1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgid == 0) {
+        float mg = -1e30f;
+        for (uint s = 0; s < 4u; ++s) {
+            if (tg_l[s] > 0.0f) mg = max(mg, tg_m[s]);
+        }
+        float lg = 0.0f;
+        float4 go0 = float4(0.0f);
+        float4 go1 = float4(0.0f);
+        for (uint s = 0; s < 4u; ++s) {
+            if (tg_l[s] > 0.0f) {
+                float sc = exp(tg_m[s] - mg);
+                lg += tg_l[s] * sc;
+                go0 = fma(tg_o0[s][lane], float4(sc), go0);
+                go1 = fma(tg_o1[s][lane], float4(sc), go1);
+            }
+        }
+        float inv_l = (lg > 0.0f) ? (1.0f / lg) : 0.0f;
+        float4 g0 = *(const device float4*)gp;
+        float4 g1 = *(const device float4*)(gp + 4u);
+        *(device float4*)op        = (go0 * inv_l) / (1.0f + exp(-g0));
+        *(device float4*)(op + 4u) = (go1 * inv_l) / (1.0f + exp(-g1));
+    }
+}
+
+// Tree verify: same online softmax as qsa_flash_attn_gate, but row r attends to
+// the pre-block slots [0, kv_start) plus the in-block rows on its own ancestor
+// path (itself included), visited in ascending row order. `parent` is int32 [T]
+// (parent[0] = -1, parent[r] < r); row r owns kv slot kv_start + r. Dense mode
+// walks the slots in positional order, so a chain-shaped tree reproduces the
+// linear kernel bit-for-bit. Sparse mode keeps the selected pre-block cells
+// (c < kv_start) in selection order and then appends the ancestors, replacing
+// any selected in-block cell; run the indexer per row at the row's own position
+// (anchor_pos + depth[r]).
+
+// One online-softmax step of the head_dim=256 tree attention. The loop phase is
+// preserved when the pre-block slots and the ancestors are walked separately, so
+// the accumulation order (and the result) is unchanged.
+inline void tree_attn_step_256(const device half* kv_k, const device half* kv_v,
+                               uint cell, uint n_head_kv, uint hk, uint l8,
+                               float4 qv0, float4 qv1,
+                               thread float4& ov0, thread float4& ov1,
+                               thread float& m_max, thread float& l_sum) {
+    size_t kv_base = (size_t(cell) * n_head_kv + hk) * 256u + l8;
+    const device half4* kp4 = (const device half4*)(kv_k + kv_base);
+    const device half4* vp4 = (const device half4*)(kv_v + kv_base);
+    float score = simd_sum(dot(qv0, float4(kp4[0])) + dot(qv1, float4(kp4[1])));
+    float m_new = (l_sum == 0.0f) ? score : max(m_max, score);
+    float alpha = (l_sum == 0.0f) ? 0.0f  : exp(m_max - m_new);
+    float p_val = exp(score - m_new);
+    l_sum = l_sum * alpha + p_val;
+    ov0 = fma(float4(p_val), float4(vp4[0]), ov0 * alpha);
+    ov1 = fma(float4(p_val), float4(vp4[1]), ov1 * alpha);
+    m_max = m_new;
+}
+
+// A row's ancestors, ascending (root first, the row itself last), in threadgroup
+// memory. Single simdgroup: lane 0 builds it.
+inline void tree_ancestors(int32_t t, const device int32_t* parent,
+                           threadgroup int32_t* tg_anc, threadgroup uint32_t* tg_n) {
+    int32_t chain[16];
+    uint32_t n = 0u;
+    int32_t c = t;
+    while (c >= 0 && n < 16u) { chain[n++] = c; c = parent[c]; }
+    for (uint32_t i = 0; i < n; ++i) tg_anc[i] = chain[n - 1u - i];
+    *tg_n = n;
+}
+
+kernel void qsa_flash_attn_gate_tree(
+    const device float* q        [[buffer(0)]], // [head_dim, n_head, T]
+    const device float* gate     [[buffer(1)]], // [head_dim, n_head, T]
+    const device half* kv_k      [[buffer(2)]], // [head_dim, n_head_kv, max_ctx]
+    const device half* kv_v      [[buffer(3)]], // [head_dim, n_head_kv, max_ctx]
+    const device int32_t* sel    [[buffer(4)]], // [n_sel_max, T]
+    const device uint32_t* sel_n [[buffer(5)]], // [T]
+    device float* out            [[buffer(6)]], // [head_dim, n_head, T]
+    const device int32_t* parent [[buffer(7)]], // [T]
+    constant QSAAttnParams& p    [[buffer(8)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]], // x=h, y=t
+    uint  lane                   [[thread_index_in_threadgroup]])
+{
+    uint h = tgid.x, t = tgid.y;
+    if (h >= p.n_head || t >= p.n_tokens) return;
+
+    threadgroup int32_t tg_anc[16];
+    threadgroup uint32_t tg_n;
+    if (lane == 0u) tree_ancestors(int32_t(t), parent, tg_anc, &tg_n);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint hd = p.head_dim;
+    uint hk = h / (p.n_head / p.n_head_kv);
+    const uint n_anc = tg_n;
+    const uint n_base = p.use_sparse ? sel_n[t] : p.kv_start;
+
+    const device float* qp = q    + (size_t(t) * p.n_head + h) * hd;
+    const device float* gp = gate + (size_t(t) * p.n_head + h) * hd;
+    device float* op       = out  + (size_t(t) * p.n_head + h) * hd;
+
+    float qv[8];
+    float ov[8];
+    uint d_per_lane = hd >> 5;
+    for (uint i = 0; i < d_per_lane; ++i) {
+        uint d = lane * d_per_lane + i;
+        qv[i] = (d < hd) ? (qp[d] * p.kq_scale) : 0.0f;
+        ov[i] = 0.0f;
+    }
+
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    if (hd == 256u) {
+        float4 qv0 = float4(qv[0], qv[1], qv[2], qv[3]);
+        float4 qv1 = float4(qv[4], qv[5], qv[6], qv[7]);
+        float4 ov0 = float4(0.0f);
+        float4 ov1 = float4(0.0f);
+        uint l8 = lane * 8u;
+        if (p.use_sparse) {
+            for (uint s = 0; s < n_base; ++s) {
+                int32_t cc = sel[size_t(t) * p.n_sel_max + s];
+                if (cc >= int32_t(p.kv_start)) continue;
+                tree_attn_step_256(kv_k, kv_v, uint(cc), p.n_head_kv, hk, l8, qv0, qv1,
+                                   ov0, ov1, m_max, l_sum);
+            }
+        } else {
+            for (uint s = 0; s < n_base; ++s) {
+                tree_attn_step_256(kv_k, kv_v, s, p.n_head_kv, hk, l8, qv0, qv1,
+                                   ov0, ov1, m_max, l_sum);
+            }
+        }
+        for (uint j = 0; j < n_anc; ++j) {
+            tree_attn_step_256(kv_k, kv_v, p.kv_start + uint(tg_anc[j]), p.n_head_kv, hk, l8,
+                               qv0, qv1, ov0, ov1, m_max, l_sum);
+        }
+        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        float4 g0 = *(const device float4*)(gp + l8);
+        float4 g1 = *(const device float4*)(gp + l8 + 4u);
+        *(device float4*)(op + l8)      = (ov0 * inv_l) / (1.0f + exp(-g0));
+        *(device float4*)(op + l8 + 4u) = (ov1 * inv_l) / (1.0f + exp(-g1));
+        return;
+    }
+
+    uint n_attend = n_base + n_anc;
+    for (uint s = 0; s < n_attend; ++s) {
+        uint c;
+        if (s < n_base) {
+            if (p.use_sparse) {
+                int32_t cc = sel[size_t(t) * p.n_sel_max + s];
+                if (cc >= int32_t(p.kv_start)) continue;
+                c = uint(cc);
+            } else {
+                c = s;
+            }
+        } else {
+            c = p.kv_start + uint(tg_anc[s - n_base]);
+        }
+        const device half* kp = kv_k + (size_t(c) * p.n_head_kv + hk) * hd;
+        const device half* vp = kv_v + (size_t(c) * p.n_head_kv + hk) * hd;
+
+        float partial = 0.0f;
+        for (uint i = 0; i < d_per_lane; ++i) {
+            uint d = lane * d_per_lane + i;
+            partial = fma(qv[i], float(kp[d]), partial);
+        }
+        float score = simd_sum(partial);
+        float m_new = (l_sum == 0.0f) ? score : max(m_max, score);
+        float alpha = (l_sum == 0.0f) ? 0.0f  : exp(m_max - m_new);
+        float p_val = exp(score - m_new);
+
+        l_sum = l_sum * alpha + p_val;
+        for (uint i = 0; i < d_per_lane; ++i) {
+            uint d = lane * d_per_lane + i;
+            ov[i] = fma(p_val, float(vp[d]), ov[i] * alpha);
+        }
+        m_max = m_new;
+    }
+
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    for (uint i = 0; i < d_per_lane; ++i) {
+        uint d = lane * d_per_lane + i;
+        if (d < hd) {
+            float sg = 1.0f / (1.0f + exp(-gp[d]));
+            op[d] = (ov[i] * inv_l) * sg;
+        }
+    }
+}
+
+// 4-simdgroup tree variant of qsa_flash_attn_gate_tree (head_dim=256, long KV).
+// The pre-block slots and the ancestors are walked as separate strided loops
+// whose phases reproduce the single sequential walk, so splitting them does not
+// change any simdgroup's accumulation.
+kernel void qsa_flash_attn_gate_tree_hd256_4sg(
+    const device float* q        [[buffer(0)]], // [256, n_head, T]
+    const device float* gate     [[buffer(1)]], // [256, n_head, T]
+    const device half* kv_k      [[buffer(2)]], // [256, n_head_kv, max_ctx]
+    const device half* kv_v      [[buffer(3)]], // [256, n_head_kv, max_ctx]
+    const device int32_t* sel    [[buffer(4)]], // [n_sel_max, T]
+    const device uint32_t* sel_n [[buffer(5)]], // [T]
+    device float* out            [[buffer(6)]], // [256, n_head, T]
+    const device int32_t* parent [[buffer(7)]], // [T]
+    constant QSAAttnParams& p    [[buffer(8)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]], // x=h, y=t
+    uint  sgid                   [[simdgroup_index_in_threadgroup]],
+    uint  lane                   [[thread_index_in_simdgroup]])
+{
+    uint h = tgid.x, t = tgid.y;
+    if (h >= p.n_head || t >= p.n_tokens) return;
+
+    threadgroup int32_t tg_anc[16];
+    threadgroup uint32_t tg_n;
+    if (sgid == 0u && lane == 0u) tree_ancestors(int32_t(t), parent, tg_anc, &tg_n);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint hk = h / (p.n_head / p.n_head_kv);
+    const uint n_anc = tg_n;
+    const uint n_base = p.use_sparse ? sel_n[t] : p.kv_start;
+    uint l8 = lane * 8u;
+
+    const device float* qp = q    + (size_t(t) * p.n_head + h) * 256u + l8;
+    const device float* gp = gate + (size_t(t) * p.n_head + h) * 256u + l8;
+    device float* op       = out  + (size_t(t) * p.n_head + h) * 256u + l8;
+
+    float4 qv0 = *(const device float4*)qp * p.kq_scale;
+    float4 qv1 = *(const device float4*)(qp + 4u) * p.kq_scale;
+    float4 ov0 = float4(0.0f);
+    float4 ov1 = float4(0.0f);
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    // Virtual slot s is handled by simdgroup s & 3; the second loop keeps that
+    // phase for the ancestors (s = n_base + j).
+    if (p.use_sparse) {
+        for (uint s = sgid; s < n_base; s += 4u) {
+            int32_t cc = sel[size_t(t) * p.n_sel_max + s];
+            if (cc >= int32_t(p.kv_start)) continue;
+            tree_attn_step_256(kv_k, kv_v, uint(cc), p.n_head_kv, hk, l8, qv0, qv1,
+                               ov0, ov1, m_max, l_sum);
+        }
+    } else {
+        for (uint s = sgid; s < n_base; s += 4u) {
+            tree_attn_step_256(kv_k, kv_v, s, p.n_head_kv, hk, l8, qv0, qv1,
+                               ov0, ov1, m_max, l_sum);
+        }
+    }
+    const uint j0 = (sgid + 4u - (n_base & 3u)) & 3u;
+    for (uint j = j0; j < n_anc; j += 4u) {
+        tree_attn_step_256(kv_k, kv_v, p.kv_start + uint(tg_anc[j]), p.n_head_kv, hk, l8,
+                           qv0, qv1, ov0, ov1, m_max, l_sum);
     }
 
     threadgroup float tg_m[4];

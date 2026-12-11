@@ -136,6 +136,7 @@ struct SpeculativeStats {
     double decode_ms = 0.0;
     double ple_gather_ms = 0.0;
     double gpu_trunk_ms = 0.0;
+    double prefill_gpu_ms = 0.0;
     double gpu_mtp_ms = 0.0;
 };
 

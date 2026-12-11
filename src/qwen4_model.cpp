@@ -25,6 +25,20 @@ bool use_serial_encoder() {
     return serial;
 }
 
+// Small-M decode MoE: group the step's 5..7 rows by expert and run the
+// threadgroup-accumulating grouped GEMM (one weight read per expert), where
+// the per-(token, slot) GEMV path reads every selected expert separately.
+// Off by default: the current grouped-GEMM kernel stages each expert's token
+// rows once per 8-output-row threadgroup, which costs more than it saves at
+// these widths (measured 150 vs 221 tok/s at T=6 on M5 Max); a revision of the
+// kernel before it was reworked measured 288 vs 262. NUOMI_MOE_MM_DECODE=1
+// enables it.
+inline bool moe_mm_decode_enabled() {
+    const char* e = std::getenv("NUOMI_MOE_MM_DECODE");
+    static const bool on = (e && std::strcmp(e, "1") == 0);
+    return on;
+}
+
 inline float sigmoid_f(float x) {
     return 1.0f / (1.0f + std::exp(-x));
 }
@@ -756,7 +770,14 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
         std::memcpy(buf_embd_->cpu_ptr, embd_override, static_cast<size_t>(T) * E * sizeof(float));
     }
 
-    const bool concurrent = (T < 8u);
+    // T=8 is the verify width of an 8-row draft block; the old `T < 8` bound
+    // made exactly that width fall back to the serial encoder and the
+    // non-fused shared expert. NUOMI_T8_CONCURRENT=1 keeps the concurrent
+    // path up to 16 rows so the width can be measured on its own.
+    // T=8 is the verify width of an 8-row draft block (anchor + 7 proposals);
+    // keep the concurrent encoder and the fused shared expert there.
+    static const bool conc_up_to16 = (std::getenv("NUOMI_T8_CONCURRENT") != nullptr);
+    const bool concurrent = (T <= 8u) || (conc_up_to16 && T <= 16u);
     const bool enc_concurrent = concurrent && !use_serial_encoder();
     static const bool prof_comp_env = (std::getenv("NUOMI_PROFILE_COMPONENTS") != nullptr);
     static int prof_comp_calls = 0;
@@ -768,7 +789,26 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
         acc += ctx_->last_gpu_ms();
         ctx_->begin_batch(enc_concurrent);
     };
+    // Temporary HC call-site attribution probe: NUOMI_PROFILE_HC=N isolates each
+    // HC kernel with a batch flush and reports the Nth T=8 pass.
+    const bool prof_hc = (std::getenv("NUOMI_PROFILE_HC") != nullptr);
+    struct HcStat { double ms = 0.0; uint64_t calls = 0; };
+    static std::unordered_map<std::string, HcStat> hc_stats;
+    auto hc_mark = [&](const std::string& name) {
+        if (!prof_hc) return;
+        ctx_->end_batch_and_wait();
+        auto& s = hc_stats[name];
+        s.ms += ctx_->last_gpu_ms();
+        s.calls++;
+        ctx_->begin_batch(enc_concurrent);
+    };
     ctx_->begin_batch_with_blits(enc_concurrent, cache_->take_pending_restore_blits());
+
+    // Temporary in-situ attribution: skip/duplicate named HC ops (timing only).
+    static const std::string hc_skip = std::getenv("NUOMI_HC_SKIP") ? std::getenv("NUOMI_HC_SKIP") : "";
+    auto hc_skipped = [&](const char* name) { return hc_skip.find(name) != std::string::npos; };
+    static const std::string hc_dup = std::getenv("NUOMI_HC_DUP") ? std::getenv("NUOMI_HC_DUP") : "";
+    auto hc_duped = [&](const char* name) { return hc_dup.find(name) != std::string::npos; };
 
     if (!embd_override) {
         k_gather_embd(*ctx_, tok_embd_.type(), tok_embd_.view,
@@ -777,21 +817,35 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
     }
 
     k_hc_init(*ctx_, {buf_embd_.get(), 0}, {buf_res_hc_.get(), 0}, E, HC, T);
+    if (hc_duped("init")) {
+        k_hc_init(*ctx_, {buf_embd_.get(), 0}, {buf_res_hc_.get(), 0}, E, HC, T);
+    }
     ctx_->memory_barrier();
+    hc_mark("init");
 
     auto run_hc_mix = [&](const MetalBufferView& res_in, uint32_t n_tok,
                           const TensorRef& w_norm, const TensorRef& w_down_inj,
                           const TensorRef& w_down, const TensorRef& w_inj, const TensorRef& w_up,
-                          bool has_inject, bool norm_already_done) {
-        if (!norm_already_done) {
+                          bool has_inject, bool norm_already_done, const char* tag) {
+        if (!norm_already_done && !hc_skipped("norm")) {
             k_hc_grouped_rmsnorm(*ctx_, res_in, w_norm.f32_view(), {buf_xn_.get(), 0},
                                  E, HC, n_tok, hp_.rms_eps);
+            if (hc_duped("norm")) {
+                k_hc_grouped_rmsnorm(*ctx_, res_in, w_norm.f32_view(), {buf_xn_.get(), 0},
+                                     E, HC, n_tok, hp_.rms_eps);
+            }
             ctx_->memory_barrier();
+            hc_mark(std::string(tag) + ".norm");
         }
         if (has_inject && w_down_inj.valid()) {
-            if (concurrent && (HCD & 255u) == 0u && HCD >= 1024u) {
+            if (hc_skipped("down")) {
+            } else if (concurrent && (HCD & 255u) == 0u && HCD >= 1024u) {
                 k_hc_down_inject_silu(*ctx_, w_down_inj.type(), {buf_xn_.get(), 0}, w_down_inj.view,
                                       {buf_lo_.get(), 0}, {buf_inject_.get(), 0}, n_tok, HCD, HC, LR, true);
+                if (hc_duped("down")) {
+                    k_hc_down_inject_silu(*ctx_, w_down_inj.type(), {buf_xn_.get(), 0}, w_down_inj.view,
+                                          {buf_lo_.get(), 0}, {buf_inject_.get(), 0}, n_tok, HCD, HC, LR, true);
+                }
             } else {
                 k_matmul(*ctx_, gemm_scratch_, w_down_inj.type(), {buf_xn_.get(), 0}, w_down_inj.view,
                          {buf_lo_inj_.get(), 0}, n_tok, LR + HC, HCD);
@@ -799,6 +853,7 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
                 k_hc_split_down_inject_silu(*ctx_, {buf_lo_inj_.get(), 0}, {buf_lo_.get(), 0},
                                             {buf_inject_.get(), 0}, HC, LR, n_tok);
             }
+            hc_mark(std::string(tag) + ".down");
         } else {
             if (concurrent && (HCD & 255u) == 0u && HCD >= 1024u && !has_inject) {
                 k_hc_down_inject_silu(*ctx_, w_down.type(), {buf_xn_.get(), 0}, w_down.view,
@@ -813,11 +868,17 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
                 ctx_->memory_barrier();
                 k_hc_scale_silu(*ctx_, {buf_lo_.get(), 0}, {buf_lo_.get(), 0}, HC, LR, n_tok);
             }
+            hc_mark(std::string(tag) + ".down");
         }
         ctx_->memory_barrier();
-        if (concurrent && (LR & 255u) == 0u && LR > 0u) {
+        if (hc_skipped("up")) {
+        } else if (concurrent && (LR & 255u) == 0u && LR > 0u) {
             k_hc_up_pre_gated_mean(*ctx_, w_up.type(), {buf_lo_.get(), 0}, w_up.view,
                                    {buf_xn_.get(), 0}, {buf_mixed_.get(), 0}, n_tok, E, HC, LR);
+            if (hc_duped("up")) {
+                k_hc_up_pre_gated_mean(*ctx_, w_up.type(), {buf_lo_.get(), 0}, w_up.view,
+                                       {buf_xn_.get(), 0}, {buf_mixed_.get(), 0}, n_tok, E, HC, LR);
+            }
         } else {
             k_matmul(*ctx_, gemm_scratch_, w_up.type(), {buf_lo_.get(), 0}, w_up.view,
                      {buf_gate_.get(), 0}, n_tok, HCD, LR);
@@ -826,6 +887,7 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
                                 E, HC, n_tok);
         }
         ctx_->memory_barrier();
+        hc_mark(std::string(tag) + ".up");
     };
 
     bool xn_ready = false;
@@ -917,13 +979,26 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
                                            do_ckpt ? &conv_ckpt_view : nullptr, do_ckpt, qkv_stride);
             ctx_->memory_barrier();
 
+            // Decode widths up to 16 rows: the prefetching, one-barrier kernel.
+            static const bool no_gdn_r16 = (std::getenv("NUOMI_NO_GDN_R16") != nullptr);
+            const bool gdn_r16 = !no_gdn_r16 && T <= 16u && hp_.ssm_d_state == 128u;
             if (L.ssm_beta_alpha.valid()) {
-                k_gdn_recurrent_step_fused(*ctx_, {buf_q_gdn_.get(), 0}, {buf_k_gdn_.get(), 0}, {buf_v_gdn_.get(), 0},
-                                           {buf_ba_.get(), 0}, L.ssm_dt.f32_view(), L.ssm_a.f32_view(),
-                                           L.ssm_norm.f32_view(), z_view,
-                                           ssm_state_view, {buf_gdn_norm_.get(), 0},
-                                           hp_.ssm_d_state, hp_.ssm_n_group, hp_.ssm_dt_rank, T, hp_.rms_eps,
-                                           do_ckpt ? &ssm_ckpt_view : nullptr, do_ckpt, z_stride, z_offset);
+                if (gdn_r16) {
+                    k_gdn_recurrent_step_fused_r16(*ctx_, {buf_q_gdn_.get(), 0}, {buf_k_gdn_.get(), 0},
+                                                   {buf_v_gdn_.get(), 0},
+                                                   {buf_ba_.get(), 0}, L.ssm_dt.f32_view(), L.ssm_a.f32_view(),
+                                                   L.ssm_norm.f32_view(), z_view,
+                                                   ssm_state_view, {buf_gdn_norm_.get(), 0},
+                                                   hp_.ssm_d_state, hp_.ssm_n_group, hp_.ssm_dt_rank, T, hp_.rms_eps,
+                                                   do_ckpt ? &ssm_ckpt_view : nullptr, do_ckpt, z_stride, z_offset);
+                } else {
+                    k_gdn_recurrent_step_fused(*ctx_, {buf_q_gdn_.get(), 0}, {buf_k_gdn_.get(), 0}, {buf_v_gdn_.get(), 0},
+                                               {buf_ba_.get(), 0}, L.ssm_dt.f32_view(), L.ssm_a.f32_view(),
+                                               L.ssm_norm.f32_view(), z_view,
+                                               ssm_state_view, {buf_gdn_norm_.get(), 0},
+                                               hp_.ssm_d_state, hp_.ssm_n_group, hp_.ssm_dt_rank, T, hp_.rms_eps,
+                                               do_ckpt ? &ssm_ckpt_view : nullptr, do_ckpt, z_stride, z_offset);
+                }
             } else {
                 k_gdn_gates(*ctx_, {buf_ba_.get(), 0}, L.ssm_dt.f32_view(), L.ssm_a.f32_view(),
                             {buf_beta_.get(), 0}, {buf_g_.get(), 0}, hp_.ssm_dt_rank, T);
@@ -1009,13 +1084,21 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
         // Fuse post-attention HC combine with FFN block's grouped RMSNorm
         MetalBufferView ffn_wn = L.hc_ffn_norm.f32_view();
         MetalBufferView xn_view{buf_xn_.get(), 0};
-        k_hc_post_combine_fused(*ctx_, {buf_res_hc_.get(), 0}, {buf_block_out_.get(), 0}, {buf_inject_.get(), 0},
-                                nullptr, nullptr, &ffn_wn, &xn_view, E, HC, T, hp_.rms_eps);
+        if (!hc_skipped("pc")) {
+            k_hc_post_combine_fused(*ctx_, {buf_res_hc_.get(), 0}, {buf_block_out_.get(), 0}, {buf_inject_.get(), 0},
+                                    nullptr, nullptr, &ffn_wn, &xn_view, E, HC, T, hp_.rms_eps);
+            if (hc_duped("pc")) {
+                k_hc_post_combine_fused(*ctx_, {buf_res_hc_.get(), 0}, {buf_block_out_.get(), 0}, {buf_inject_.get(), 0},
+                                        nullptr, nullptr, &ffn_wn, &xn_view, E, HC, T, hp_.rms_eps);
+            }
+        }
         ctx_->memory_barrier();
+        hc_mark("post_combine.attn");
+        hc_mark("round");
 
         // 2. MoE FFN block
         run_hc_mix({buf_res_hc_.get(), 0}, T, L.hc_ffn_norm, L.hc_ffn_down_inject,
-                   L.hc_ffn_down, L.hc_ffn_inject, L.hc_ffn_up, true, true);
+                   L.hc_ffn_down, L.hc_ffn_inject, L.hc_ffn_up, true, true, "ffn");
         flush_comp(ms_hc);
 
         bool has_sh = false;
@@ -1039,9 +1122,13 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
             // Large-T prefill: group tokens by expert so each expert weight block is
             // read once instead of once per (token, slot) selection.
             static const bool no_grouped_prefill = (std::getenv("NUOMI_NO_GROUPED_PREFILL") != nullptr);
+            static const uint32_t grouped_moe_min = [] {
+                const char* e = std::getenv("NUOMI_GROUPED_MOE_MIN");
+                return e ? static_cast<uint32_t>(std::atoi(e)) : 9u;
+            }();
             const bool use_prefill_grouped_moe =
                 !no_grouped_prefill &&
-                (T >= 8u) && (T <= 2048u) && (hp_.n_expert > 0u) && (hp_.n_expert <= 512u) &&
+                (T >= grouped_moe_min) && (T <= 2048u) && (hp_.n_expert > 0u) && (hp_.n_expert <= 512u) &&
                 (hp_.n_expert_used <= 16u) && ((E & 255u) == 0u) && ((hp_.n_ff_exp & 255u) == 0u) &&
                 !L.ffn_gate_up_exps.valid() && L.ffn_gate_exps.valid() && L.ffn_down_exps.valid() &&
                 (L.ffn_gate_exps.type() == L.ffn_up_exps.type());
@@ -1068,13 +1155,35 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
                                     (E & 255u) == 0u && (hp_.n_ff_exp & 255u) == 0u &&
                                     !L.ffn_gate_up_exps.valid() &&
                                     L.ffn_gate_exps.type() == L.ffn_up_exps.type());
-            if (use_prefill_grouped_moe) {
+            const bool use_moe_mm_decode = (T >= 5u && T <= 7u && moe_mm_decode_enabled() &&
+                                            hp_.n_expert_used <= 16u && (E & 255u) == 0u &&
+                                            (hp_.n_ff_exp & 255u) == 0u &&
+                                            !L.ffn_gate_up_exps.valid() &&
+                                            L.ffn_gate_exps.type() == L.ffn_up_exps.type() &&
+                                            moe_mm_type_ok(L.ffn_gate_exps.type()) &&
+                                            moe_mm_type_ok(L.ffn_down_exps.type()));
+            // IQ3_S-only fused pair (shaders/nuomi_iq3s_moe.metal): one dispatch
+            // for gate+up+SwiGLU and one for down+weighted, no split/silu/slots/
+            // reduce. Opt-in until the whole-step numbers are settled.
+            // Default on: the fused IQ3_S pair is 1.13x the generic expert GEMV
+            // on the real distribution (test_moe_tile). 27/30 MoE layers are
+            // IQ3_S gate/up + IQ3_S down; the rest fall back.
+            static const bool iq3s_fused_env = (std::getenv("NUOMI_NO_MOE_IQ3S_FUSED") == nullptr);
+            const bool use_iq3s_fused_moe = iq3s_fused_env &&
+                (T >= 5u && T <= 8u) && hp_.n_expert_used <= 8u &&
+                (E & 255u) == 0u && (hp_.n_ff_exp & 255u) == 0u &&
+                !L.ffn_gate_up_exps.valid() &&
+                L.ffn_gate_exps.valid() && L.ffn_up_exps.valid() && L.ffn_down_exps.valid() &&
+                L.ffn_gate_exps.type() == L.ffn_up_exps.type() &&
+                L.ffn_gate_exps.type() == GGMLType::IQ3_S &&
+                L.ffn_down_exps.type() == GGMLType::IQ3_S;
+            if (!use_iq3s_fused_moe && (use_prefill_grouped_moe || use_moe_mm_decode)) {
                 k_moe_router_topk(*ctx_, {buf_router_logits_.get(), 0}, {buf_exp_ids_.get(), 0},
                                   {buf_exp_weights_.get(), 0}, hp_.n_expert, hp_.n_expert_used, T);
                 ctx_->memory_barrier();
                 k_moe_build_expert_groups(*ctx_, {buf_exp_ids_.get(), 0}, {buf_moe_uniq_.get(), 0},
                                           hp_.n_expert, hp_.n_expert_used, T);
-            } else if (use_grouped_moe) {
+            } else if (use_grouped_moe && !use_iq3s_fused_moe) {
                 k_moe_router_topk_grouped(*ctx_, {buf_router_logits_.get(), 0}, {buf_exp_ids_.get(), 0},
                                           {buf_exp_weights_.get(), 0}, {buf_moe_uniq_.get(), 0},
                                           hp_.n_expert, hp_.n_expert_used, T);
@@ -1174,11 +1283,20 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
         MetalBufferView next_wn = fuse_next_attn
             ? layers_[il + 1u].hc_attn_norm.f32_view()
             : (fuse_head_norm ? hc_head_norm_.f32_view() : MetalBufferView{});
-        k_hc_post_combine_fused(*ctx_, {buf_res_hc_.get(), 0}, {buf_block_out_.get(), 0}, {buf_inject_.get(), 0},
-                                has_sh ? &sh_out_v : nullptr, has_sh ? &sh_sc_v : nullptr,
-                                (fuse_next_attn || fuse_head_norm) ? &next_wn : nullptr,
-                                (fuse_next_attn || fuse_head_norm) ? &xn_view : nullptr,
-                                E, HC, T, hp_.rms_eps);
+        if (!hc_skipped("pc")) {
+            k_hc_post_combine_fused(*ctx_, {buf_res_hc_.get(), 0}, {buf_block_out_.get(), 0}, {buf_inject_.get(), 0},
+                                    has_sh ? &sh_out_v : nullptr, has_sh ? &sh_sc_v : nullptr,
+                                    (fuse_next_attn || fuse_head_norm) ? &next_wn : nullptr,
+                                    (fuse_next_attn || fuse_head_norm) ? &xn_view : nullptr,
+                                    E, HC, T, hp_.rms_eps);
+            if (hc_duped("pc")) {
+                k_hc_post_combine_fused(*ctx_, {buf_res_hc_.get(), 0}, {buf_block_out_.get(), 0}, {buf_inject_.get(), 0},
+                                        has_sh ? &sh_out_v : nullptr, has_sh ? &sh_sc_v : nullptr,
+                                        (fuse_next_attn || fuse_head_norm) ? &next_wn : nullptr,
+                                        (fuse_next_attn || fuse_head_norm) ? &xn_view : nullptr,
+                                        E, HC, T, hp_.rms_eps);
+            }
+        }
         ctx_->memory_barrier();
         flush_comp(ms_hc);
         xn_ready = fuse_next_attn;
@@ -1191,7 +1309,7 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
     // Final HC head mixer + output projection
     uint32_t t_off = all_logits ? 0u : (T - 1u);
     MetalBufferView res_slice{buf_res_hc_.get(), static_cast<size_t>(t_off) * HCD * sizeof(float)};
-    run_hc_mix(res_slice, logits_T, hc_head_norm_, TensorRef{}, hc_head_down_, TensorRef{}, hc_head_up_, false, final_xn_ready);
+    run_hc_mix(res_slice, logits_T, hc_head_norm_, TensorRef{}, hc_head_down_, TensorRef{}, hc_head_up_, false, final_xn_ready, "head");
     flush_comp(ms_hc);
 
     k_matmul(*ctx_, gemm_scratch_, output_.type(), {buf_mixed_.get(), 0}, output_.view,
@@ -1210,6 +1328,32 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
         std::fprintf(stderr,
                      "[NUOMI][CompProf T=%u] HC=%.2f | GDN=%.2f | QSA=%.2f | Router+Sh=%.2f | MoE_gu=%.2f | MoE_dn=%.2f | Out=%.2f | Sum=%.2f ms\n",
                      T, ms_hc, ms_gdn, ms_qsa, ms_router_sh, ms_moe_gu, ms_moe_dn, ms_out, tot);
+    }
+    if (prof_hc && T == 8u) {
+        static int hc_pass = 0;
+        static const int hc_target = std::atoi(std::getenv("NUOMI_PROFILE_HC"));
+        static std::unordered_map<std::string, HcStat> all_stats;
+        for (const auto& kv : hc_stats) {
+            all_stats[kv.first].ms += kv.second.ms;
+            all_stats[kv.first].calls += kv.second.calls;
+        }
+        hc_stats.clear();
+        if (++hc_pass == hc_target) {
+            std::vector<std::pair<std::string, HcStat>> rows(all_stats.begin(), all_stats.end());
+            std::sort(rows.begin(), rows.end(),
+                      [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+            double tot = 0.0;
+            for (const auto& r : rows) tot += r.second.ms;
+            std::fprintf(stderr, "[NUOMI][HcProf T=8] isolated-serialized per call site (calls, ms, us/call):\n");
+            for (const auto& r : rows) {
+                std::fprintf(stderr, "  %-18s %4llu calls %8.2f ms  %7.1f us/call\n",
+                             r.first.c_str(), (unsigned long long)r.second.calls,
+                             r.second.ms, 1000.0 * r.second.ms / double(r.second.calls));
+            }
+            std::fprintf(stderr, "  %-18s %4s        %8.2f ms\n", "TOTAL", "", tot);
+            all_stats.clear();
+            hc_pass = 0;
+        }
     }
 
     if (out_logits) {
@@ -2196,6 +2340,7 @@ std::vector<int32_t> Qwen4ExpModel::generate_speculative(
         stats->prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         stats->ple_gather_ms += last_ple_ms_;
         stats->gpu_trunk_ms += last_gpu_ms_;
+        stats->prefill_gpu_ms += last_gpu_ms_;
     }
 
     const uint32_t HCD = hp_.n_embd * hp_.hc_mult;
