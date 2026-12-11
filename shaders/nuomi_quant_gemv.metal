@@ -21,6 +21,8 @@ struct HCDownGemvParams {
     uint32_t hc;
     uint32_t hc_lr;
     uint32_t has_inject;
+    uint32_t tokx;
+    uint32_t tptg;
 };
 
 struct HCUpGemvParams {
@@ -28,6 +30,8 @@ struct HCUpGemvParams {
     uint32_t n_embd;
     uint32_t hc;
     uint32_t hc_lr;
+    uint32_t tokx;
+    uint32_t tptg;   // tokens sharing one weight pass
 };
 
 // ---------------- Per-format 8-element lane decoders ----------------
@@ -1946,7 +1950,7 @@ kernel void gemv_gate_up_swiglu_##NAME(                                         
         }                                                                                              \
         return;                                                                                        \
     }                                                                                                  \
-    uint m = tgid.y;                                                                                   \
+    uint m = tgid.y;                                                                 \
     if (m >= p.M) return;                                                                              \
     const device float* xm = X + size_t(m) * size_t(p.K);                                              \
     float acc_g0 = 0.0f, acc_u0 = 0.0f, acc_g1 = 0.0f, acc_u1 = 0.0f;                                  \
@@ -1979,7 +1983,7 @@ kernel void hc_down_inject_silu_##NAME(                                         
     uint  nsg                  [[simdgroups_per_threadgroup]],                                         \
     uint  lane                 [[thread_index_in_simdgroup]])                                          \
 {                                                                                                      \
-    uint row0 = tgid.x * 2u;                                                                           \
+    uint row0 = (p.tptg > 1u ? tgid.y : (p.tokx ? tgid.y : tgid.x)) * 2u;                             \
     uint n_tot = p.hc_lr + (p.has_inject ? p.hc : 0u);                                                 \
     if (row0 >= n_tot) return;                                                                         \
     TG_SETUP(nsg * 32u)                                                                                \
@@ -1987,6 +1991,62 @@ kernel void hc_down_inject_silu_##NAME(                                         
     size_t row_bytes = (size_t(p.K) * (STEP_BYTES)) >> 8;                                              \
     const device uint8_t* w0 = W + size_t(row0) * row_bytes;                                           \
     const device uint8_t* w1 = has1 ? (w0 + row_bytes) : w0;                                           \
+    if (p.tptg == 4u) {                                                                                \
+        const uint qb = (p.tokx ? tgid.y : tgid.x) * 4u;                                           \
+        threadgroup float sg_s[16][8];                                                                 \
+        float a00 = 0.0f, a01 = 0.0f, a02 = 0.0f, a03 = 0.0f;                                          \
+        float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;                                          \
+        for (uint k0 = sgid * 256u; k0 < p.K; k0 += nsg * 256u) {                                      \
+            size_t boff = size_t(k0 >> 8) * (STEP_BYTES);                                              \
+            float4 x00, x01, x10, x11, x20, x21, x30, x31;                                             \
+            LOAD_X4_FN(X + size_t(qb + 0u) * size_t(p.K) + k0, lane, x00, x01);                        \
+            LOAD_X4_FN(X + size_t(qb + 1u) * size_t(p.K) + k0, lane, x10, x11);                        \
+            LOAD_X4_FN(X + size_t(qb + 2u) * size_t(p.K) + k0, lane, x20, x21);                        \
+            LOAD_X4_FN(X + size_t(qb + 3u) * size_t(p.K) + k0, lane, x30, x31);                        \
+            float sx0 = sum_x8(x00, x01), sx1 = sum_x8(x10, x11);                                      \
+            float sx2 = sum_x8(x20, x21), sx3 = sum_x8(x30, x31);                                      \
+            float4 ww0, ww1; float sc, nm;                                                             \
+            UNPACK8_FN(w0 + boff, lane, ww0, ww1, sc, nm);                                             \
+            a00 += eval_unpack8(ww0, ww1, sc, nm, x00, x01, sx0);                                      \
+            a01 += eval_unpack8(ww0, ww1, sc, nm, x10, x11, sx1);                                      \
+            a02 += eval_unpack8(ww0, ww1, sc, nm, x20, x21, sx2);                                      \
+            a03 += eval_unpack8(ww0, ww1, sc, nm, x30, x31, sx3);                                      \
+            UNPACK8_FN(w1 + boff, lane, ww0, ww1, sc, nm);                                             \
+            a10 += eval_unpack8(ww0, ww1, sc, nm, x00, x01, sx0);                                      \
+            a11 += eval_unpack8(ww0, ww1, sc, nm, x10, x11, sx1);                                      \
+            a12 += eval_unpack8(ww0, ww1, sc, nm, x20, x21, sx2);                                      \
+            a13 += eval_unpack8(ww0, ww1, sc, nm, x30, x31, sx3);                                      \
+        }                                                                                              \
+        float s00 = simd_sum(a00), s01 = simd_sum(a01);                                                \
+        float s02 = simd_sum(a02), s03 = simd_sum(a03);                                                \
+        float s10 = simd_sum(a10), s11 = simd_sum(a11);                                                \
+        float s12 = simd_sum(a12), s13 = simd_sum(a13);                                                \
+        if (lane == 0) {                                                                               \
+            sg_s[sgid][0] = s00; sg_s[sgid][1] = s01; sg_s[sgid][2] = s02; sg_s[sgid][3] = s03;        \
+            sg_s[sgid][4] = s10; sg_s[sgid][5] = s11; sg_s[sgid][6] = s12; sg_s[sgid][7] = s13;        \
+        }                                                                                              \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                               \
+        if (sgid == 0 && lane < 4u) {                                                                  \
+            uint tok = qb + lane;                                                                      \
+            float t0 = 0.0f, t1 = 0.0f;                                                                \
+            for (uint u = 0; u < nsg; ++u) { t0 += sg_s[u][lane]; t1 += sg_s[u][4u + lane]; }          \
+            float v0 = t0 / float(p.hc), v1 = t1 / float(p.hc);                                        \
+            if (row0 < p.hc_lr) {                                                                      \
+                lo_out[size_t(tok) * p.hc_lr + row0] = v0 / (1.0f + exp(-v0));                         \
+            } else {                                                                                   \
+                inject_out[size_t(tok) * p.hc + (row0 - p.hc_lr)] = v0;                                \
+            }                                                                                          \
+            if (has1) {                                                                                \
+                uint row1 = row0 + 1u;                                                                 \
+                if (row1 < p.hc_lr) {                                                                  \
+                    lo_out[size_t(tok) * p.hc_lr + row1] = v1 / (1.0f + exp(-v1));                     \
+                } else {                                                                               \
+                    inject_out[size_t(tok) * p.hc + (row1 - p.hc_lr)] = v1;                            \
+                }                                                                                      \
+            }                                                                                          \
+        }                                                                                              \
+        return;                                                                                        \
+    }                                                                                                  \
     if (p.M >= 2u && p.M <= 4u) {                                                                      \
         const uint M = p.M;                                                                            \
         threadgroup float sg_s[16][8];                                                                 \
@@ -2086,7 +2146,7 @@ kernel void hc_down_inject_silu_##NAME(                                         
         }                                                                                              \
         return;                                                                                        \
     }                                                                                                  \
-    uint m = tgid.y;                                                                                   \
+    uint m = p.tokx ? tgid.x : tgid.y;                                                                 \
     if (m >= p.M) return;                                                                              \
     const device float* xm = X + size_t(m) * size_t(p.K);                                              \
     float acc0 = 0.0f, acc1 = 0.0f;                                                                    \
@@ -2134,10 +2194,68 @@ kernel void hc_up_pre_gated_mean_##NAME(                                        
     uint  lane                [[thread_index_in_simdgroup]])                                           \
 {                                                                                                      \
     TG_SETUP(128u)                                                                                     \
-    uint d0 = tgid.x * 8u + sgid * 2u;                                                                 \
+    uint d0 = (p.tptg > 1u ? tgid.y : (p.tokx ? tgid.y : tgid.x)) * 8u + sgid * 2u;                  \
     if (d0 >= p.n_embd) return;                                                                        \
     bool has1 = (d0 + 1u) < p.n_embd;                                                                  \
     size_t row_bytes = (size_t(p.hc_lr) * (STEP_BYTES)) >> 8;                                          \
+    if (p.tptg == 4u && p.hc_lr == 256u && p.hc == 4u) {                                               \
+        const uint qb = tgid.x * 4u;                                                                   \
+        size_t s_stride = size_t(p.n_embd) * row_bytes;                                                \
+        const device uint8_t* w0 = W_up + size_t(d0) * row_bytes;                                      \
+        const device uint8_t* w1 = has1 ? (w0 + row_bytes) : w0;                                       \
+        float4 x00, x01, x10, x11, x20, x21, x30, x31;                                                 \
+        LOAD_X4_FN(lo + size_t(qb + 0u) * size_t(p.hc_lr), lane, x00, x01);                            \
+        LOAD_X4_FN(lo + size_t(qb + 1u) * size_t(p.hc_lr), lane, x10, x11);                            \
+        LOAD_X4_FN(lo + size_t(qb + 2u) * size_t(p.hc_lr), lane, x20, x21);                            \
+        LOAD_X4_FN(lo + size_t(qb + 3u) * size_t(p.hc_lr), lane, x30, x31);                            \
+        float sx0 = sum_x8(x00, x01), sx1 = sum_x8(x10, x11);                                          \
+        float sx2 = sum_x8(x20, x21), sx3 = sum_x8(x30, x31);                                          \
+        float a00 = 0.0f, a01 = 0.0f, a10 = 0.0f, a11 = 0.0f;                                          \
+        float a20 = 0.0f, a21 = 0.0f, a30 = 0.0f, a31 = 0.0f;                                          \
+        for (uint c = 0; c < 4u; ++c) {                                                                \
+            float4 ww0, ww1; float sc, nm;                                                             \
+            UNPACK8_FN(w0 + size_t(c) * s_stride, lane, ww0, ww1, sc, nm);                             \
+            float4 g0w0 = ww0, g0w1 = ww1; float g0s = sc, g0n = nm;                                   \
+            UNPACK8_FN(w1 + size_t(c) * s_stride, lane, ww0, ww1, sc, nm);                             \
+            float g00 = simd_sum(eval_unpack8(g0w0, g0w1, g0s, g0n, x00, x01, sx0));                   \
+            float g01 = simd_sum(eval_unpack8(g0w0, g0w1, g0s, g0n, x10, x11, sx1));                   \
+            float g02 = simd_sum(eval_unpack8(g0w0, g0w1, g0s, g0n, x20, x21, sx2));                   \
+            float g03 = simd_sum(eval_unpack8(g0w0, g0w1, g0s, g0n, x30, x31, sx3));                   \
+            float h00 = simd_sum(eval_unpack8(ww0, ww1, sc, nm, x00, x01, sx0));                       \
+            float h01 = simd_sum(eval_unpack8(ww0, ww1, sc, nm, x10, x11, sx1));                       \
+            float h02 = simd_sum(eval_unpack8(ww0, ww1, sc, nm, x20, x21, sx2));                       \
+            float h03 = simd_sum(eval_unpack8(ww0, ww1, sc, nm, x30, x31, sx3));                       \
+            if (lane == 0) {                                                                           \
+                size_t xb0 = size_t(qb + 0u) * 4u * p.n_embd + d0 + size_t(c) * p.n_embd;              \
+                size_t xb1 = size_t(qb + 1u) * 4u * p.n_embd + d0 + size_t(c) * p.n_embd;              \
+                size_t xb2 = size_t(qb + 2u) * 4u * p.n_embd + d0 + size_t(c) * p.n_embd;              \
+                size_t xb3 = size_t(qb + 3u) * 4u * p.n_embd + d0 + size_t(c) * p.n_embd;              \
+                a00 += xn[xb0] / (1.0f + exp(-g00));                                                   \
+                a10 += xn[xb1] / (1.0f + exp(-g01));                                                   \
+                a20 += xn[xb2] / (1.0f + exp(-g02));                                                   \
+                a30 += xn[xb3] / (1.0f + exp(-g03));                                                   \
+                if (has1) {                                                                            \
+                    a01 += xn[xb0 + 1u] / (1.0f + exp(-h00));                                          \
+                    a11 += xn[xb1 + 1u] / (1.0f + exp(-h01));                                          \
+                    a21 += xn[xb2 + 1u] / (1.0f + exp(-h02));                                          \
+                    a31 += xn[xb3 + 1u] / (1.0f + exp(-h03));                                          \
+                }                                                                                      \
+            }                                                                                          \
+        }                                                                                              \
+        if (lane == 0) {                                                                               \
+            mixed[size_t(qb + 0u) * p.n_embd + d0] = a00 * 0.25f;                                      \
+            mixed[size_t(qb + 1u) * p.n_embd + d0] = a10 * 0.25f;                                      \
+            mixed[size_t(qb + 2u) * p.n_embd + d0] = a20 * 0.25f;                                      \
+            mixed[size_t(qb + 3u) * p.n_embd + d0] = a30 * 0.25f;                                      \
+            if (has1) {                                                                                \
+                mixed[size_t(qb + 0u) * p.n_embd + d0 + 1u] = a01 * 0.25f;                             \
+                mixed[size_t(qb + 1u) * p.n_embd + d0 + 1u] = a11 * 0.25f;                             \
+                mixed[size_t(qb + 2u) * p.n_embd + d0 + 1u] = a21 * 0.25f;                             \
+                mixed[size_t(qb + 3u) * p.n_embd + d0 + 1u] = a31 * 0.25f;                             \
+            }                                                                                          \
+        }                                                                                              \
+        return;                                                                                        \
+    }                                                                                                  \
     if (p.M == 2u && p.hc_lr == 256u && p.hc == 4u) {                                                  \
         float4 x00, x01, x10, x11;                                                                     \
         LOAD_X4_FN(lo, lane, x00, x01);                                                                \
@@ -2276,7 +2394,7 @@ kernel void hc_up_pre_gated_mean_##NAME(                                        
         }                                                                                              \
         return;                                                                                        \
     }                                                                                                  \
-    uint m = tgid.y;                                                                                   \
+    uint m = p.tokx ? tgid.x : tgid.y;                                                                 \
     if (m >= p.M) return;                                                                              \
     const device float* lo_m = lo + size_t(m) * size_t(p.hc_lr);                                       \
     if (p.hc_lr == 256u && p.hc == 4u) {                                                               \

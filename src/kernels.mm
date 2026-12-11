@@ -14,8 +14,8 @@ namespace {
 
 struct GemvParams { uint32_t M, N, K; };
 struct MoeGemvParams { uint32_t M, N, K, top_k, expert_stride_bytes, x_per_k; };
-struct HCDownGemvParams { uint32_t M, K, hc, hc_lr, has_inject; };
-struct HCUpGemvParams { uint32_t M, n_embd, hc, hc_lr; };
+struct HCDownGemvParams { uint32_t M, K, hc, hc_lr, has_inject, tokx, tptg; };
+struct HCUpGemvParams { uint32_t M, n_embd, hc, hc_lr, tokx, tptg; };
 struct MppGemmParams { uint32_t M, N, K; };
 struct NormParams { uint32_t dim, n_rows; float eps; uint32_t w_is_bf16; };
 struct HCParams { uint32_t n_embd, hc, n_tokens; float eps; };
@@ -645,13 +645,21 @@ void k_hc_down_inject_silu(MetalContext& ctx, GGMLType t,
                            uint32_t M, uint32_t K, uint32_t hc, uint32_t hc_lr, bool has_inject) {
     auto& c = get_pso_cache(ctx);
     void* pso = pso_quant(ctx, c.hc_down_inject_silu, "hc_down_inject_silu_", "", t);
-    HCDownGemvParams p{M, K, hc, hc_lr, has_inject ? 1u : 0u};
-    uint32_t n_tot = hc_lr + (has_inject ? hc : 0u);
-    uint32_t gx = (n_tot + 1u) / 2u;
+    // Verify-width (M=8) grid: the token dimension is the fast-varying one so
+    // the tokens reading the same weight rows are co-scheduled, and four tokens
+    // share one weight pass (the kernel loops them inside the threadgroup; the
+    // per-token reduction order is unchanged). M<=4 keeps its own fast paths.
+    const uint32_t n_tot = hc_lr + (has_inject ? hc : 0u);
+    const uint32_t tptg = (M >= 8u && (M % 4u) == 0u) ? 4u : 1u;
+    const uint32_t tokx = (M >= 5u && tptg == 1u) ? 1u : 0u;
+    HCDownGemvParams p{M, K, hc, hc_lr, has_inject ? 1u : 0u, tokx, tptg};
+    uint32_t rows = (n_tot + 1u) / 2u;
+    uint32_t gx = (tptg > 1u) ? (M / tptg) : (tokx ? M : rows);
     // Skinny-N / long-K HC down projections are latency-starved with 4 simdgroups:
     // widen the threadgroup so K is split 16 ways (more loads in flight per TG).
     uint32_t tg = (K >= 2048u && n_tot < 512u) ? 512u : 128u;
-    uint32_t gy = (M >= 2u && M <= 4u) ? 1u : M;
+    uint32_t gy = (tptg > 1u) ? rows
+                             : (tokx ? rows : ((M >= 2u && M <= 4u) ? 1u : M));
     MetalBufferView bufs[4] = {X, W, lo_out, inject_out};
     ctx.dispatch_grid_pso(pso, gx, gy, 1, tg, 1, 1, bufs, 4, &p, sizeof(p), 4);
 }
@@ -662,9 +670,15 @@ void k_hc_up_pre_gated_mean(MetalContext& ctx, GGMLType t,
                             uint32_t M, uint32_t n_embd, uint32_t hc, uint32_t hc_lr) {
     auto& c = get_pso_cache(ctx);
     void* pso = pso_quant(ctx, c.hc_up_pre_gated_mean, "hc_up_pre_gated_mean_", "", t);
-    HCUpGemvParams p{M, n_embd, hc, hc_lr};
-    uint32_t gx = (n_embd + 7u) / 8u;
-    uint32_t gy = (M >= 2u && M <= 4u && hc_lr == 256u && hc == 4u) ? 1u : M;
+    // Same token-major / four-tokens-per-weight-pass scheme as the down kernel.
+    uint32_t tptg = (hc_lr == 256u && hc == 4u && M >= 8u && (M % 4u) == 0u) ? 4u : 1u;
+    const uint32_t tokx = (M >= 5u && tptg == 1u) ? 1u : 0u;
+    HCUpGemvParams p{M, n_embd, hc, hc_lr, tokx, tptg};
+    uint32_t dims = (n_embd + 7u) / 8u;
+    uint32_t gx = (tptg > 1u) ? (M / tptg) : (tokx ? M : dims);
+    uint32_t gy = (tptg > 1u) ? dims
+                              : (tokx ? dims
+                                      : ((M >= 2u && M <= 4u && hc_lr == 256u && hc == 4u) ? 1u : M));
     MetalBufferView bufs[4] = {lo, W_up, xn, mixed};
     ctx.dispatch_grid_pso(pso, gx, gy, 1, 128, 1, 1, bufs, 4, &p, sizeof(p), 4);
 }
