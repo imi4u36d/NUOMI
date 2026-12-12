@@ -374,6 +374,8 @@ const char* tile_kernel(GGMLType t) {
         case GGMLType::Q6_K:   return "gemm_tile_q6k";
         case GGMLType::IQ4_XS: return "gemm_tile_iq4_xs";
         case GGMLType::Q8_0:   return "gemm_tile_q8_0";
+        case GGMLType::Q5_K:   return "gemm_tile_q5k";
+        case GGMLType::Q4_K:   return "gemm_tile_q4k";
         default:               return nullptr;
     }
 }
@@ -407,7 +409,7 @@ Selection select_m8(GGMLType t, uint32_t N, uint32_t K) {
     const bool gemm_tile_off = std::getenv("NUOMI_NO_GEMM_TILE") != nullptr;
     if (!gemm_tile_off && (K % 256u) == 0u && (N % 32u) == 0u) {
         if (const char* tile = tile_kernel(t)) {
-            s.kernel = tile;   // M=8 is inside the tile's 1..16 row window
+            s.kernel = tile;   // M=8 is inside the tile's 5..16 row window
             s.kind = PathKind::GemmTile;
             return s;
         }

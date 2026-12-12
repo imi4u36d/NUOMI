@@ -804,11 +804,6 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
     };
     ctx_->begin_batch_with_blits(enc_concurrent, cache_->take_pending_restore_blits());
 
-    // Temporary in-situ attribution: skip/duplicate named HC ops (timing only).
-    static const std::string hc_skip = std::getenv("NUOMI_HC_SKIP") ? std::getenv("NUOMI_HC_SKIP") : "";
-    auto hc_skipped = [&](const char* name) { return hc_skip.find(name) != std::string::npos; };
-    static const std::string hc_dup = std::getenv("NUOMI_HC_DUP") ? std::getenv("NUOMI_HC_DUP") : "";
-    auto hc_duped = [&](const char* name) { return hc_dup.find(name) != std::string::npos; };
 
     if (!embd_override) {
         k_gather_embd(*ctx_, tok_embd_.type(), tok_embd_.view,
@@ -821,13 +816,12 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
         k_hc_init(*ctx_, {buf_embd_.get(), 0}, {buf_res_hc_.get(), 0}, E, HC, T);
     }
     ctx_->memory_barrier();
-    hc_mark("init");
 
     auto run_hc_mix = [&](const MetalBufferView& res_in, uint32_t n_tok,
                           const TensorRef& w_norm, const TensorRef& w_down_inj,
                           const TensorRef& w_down, const TensorRef& w_inj, const TensorRef& w_up,
-                          bool has_inject, bool norm_already_done, const char* tag) {
-        if (!norm_already_done && !hc_skipped("norm")) {
+                          bool has_inject, bool norm_already_done) {
+        if (!norm_already_done) {
             k_hc_grouped_rmsnorm(*ctx_, res_in, w_norm.f32_view(), {buf_xn_.get(), 0},
                                  E, HC, n_tok, hp_.rms_eps);
             if (hc_duped("norm")) {
@@ -835,11 +829,9 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
                                      E, HC, n_tok, hp_.rms_eps);
             }
             ctx_->memory_barrier();
-            hc_mark(std::string(tag) + ".norm");
         }
         if (has_inject && w_down_inj.valid()) {
-            if (hc_skipped("down")) {
-            } else if (concurrent && (HCD & 255u) == 0u && HCD >= 1024u) {
+            if (concurrent && (HCD & 255u) == 0u && HCD >= 1024u) {
                 k_hc_down_inject_silu(*ctx_, w_down_inj.type(), {buf_xn_.get(), 0}, w_down_inj.view,
                                       {buf_lo_.get(), 0}, {buf_inject_.get(), 0}, n_tok, HCD, HC, LR, true);
                 if (hc_duped("down")) {
@@ -853,7 +845,6 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
                 k_hc_split_down_inject_silu(*ctx_, {buf_lo_inj_.get(), 0}, {buf_lo_.get(), 0},
                                             {buf_inject_.get(), 0}, HC, LR, n_tok);
             }
-            hc_mark(std::string(tag) + ".down");
         } else {
             if (concurrent && (HCD & 255u) == 0u && HCD >= 1024u && !has_inject) {
                 k_hc_down_inject_silu(*ctx_, w_down.type(), {buf_xn_.get(), 0}, w_down.view,
@@ -868,11 +859,9 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
                 ctx_->memory_barrier();
                 k_hc_scale_silu(*ctx_, {buf_lo_.get(), 0}, {buf_lo_.get(), 0}, HC, LR, n_tok);
             }
-            hc_mark(std::string(tag) + ".down");
         }
         ctx_->memory_barrier();
-        if (hc_skipped("up")) {
-        } else if (concurrent && (LR & 255u) == 0u && LR > 0u) {
+        if (concurrent && (LR & 255u) == 0u && LR > 0u) {
             k_hc_up_pre_gated_mean(*ctx_, w_up.type(), {buf_lo_.get(), 0}, w_up.view,
                                    {buf_xn_.get(), 0}, {buf_mixed_.get(), 0}, n_tok, E, HC, LR);
             if (hc_duped("up")) {
@@ -887,7 +876,6 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
                                 E, HC, n_tok);
         }
         ctx_->memory_barrier();
-        hc_mark(std::string(tag) + ".up");
     };
 
     bool xn_ready = false;
@@ -1098,7 +1086,7 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
 
         // 2. MoE FFN block
         run_hc_mix({buf_res_hc_.get(), 0}, T, L.hc_ffn_norm, L.hc_ffn_down_inject,
-                   L.hc_ffn_down, L.hc_ffn_inject, L.hc_ffn_up, true, true, "ffn");
+                   L.hc_ffn_down, L.hc_ffn_inject, L.hc_ffn_up, true, true);
         flush_comp(ms_hc);
 
         bool has_sh = false;
@@ -1309,7 +1297,7 @@ void Qwen4ExpModel::forward_gpu_core(const std::vector<int32_t>& tokens,
     // Final HC head mixer + output projection
     uint32_t t_off = all_logits ? 0u : (T - 1u);
     MetalBufferView res_slice{buf_res_hc_.get(), static_cast<size_t>(t_off) * HCD * sizeof(float)};
-    run_hc_mix(res_slice, logits_T, hc_head_norm_, TensorRef{}, hc_head_down_, TensorRef{}, hc_head_up_, false, final_xn_ready, "head");
+    run_hc_mix(res_slice, logits_T, hc_head_norm_, TensorRef{}, hc_head_down_, TensorRef{}, hc_head_up_, false, final_xn_ready);
     flush_comp(ms_hc);
 
     k_matmul(*ctx_, gemm_scratch_, output_.type(), {buf_mixed_.get(), 0}, output_.view,
