@@ -1,20 +1,6 @@
-# Build output
-build/
+# Runtime dependency checkout, installed pixi env, downloaded checkpoints
+vendor/
+__pycache__/
+*.pyc
 
-# Model weights (downloaded / moved locally, not source)
-models/
-
-# Generated synthetic checkpoints (regenerate with ./build/nuomi gen-synth)
-synth_qwen4/
-
-# macOS
 .DS_Store
-
-# Editor/IDE
-.vscode/
-.idea/
-
-# Object/archive artifacts
-*.o
-*.a
-*.dylib

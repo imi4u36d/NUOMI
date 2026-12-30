@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+#
+# NUOMI — FLiTo image-to-3D engine CLI.
+#
+# Usage:
+#   nuomi serve [--port 8500] [--models-dir DIR] [--model NAME|PATH]
+#               [--voxel-decoder PATH|none] [upstream demo args...]
+#   nuomi version | --version
+#
+# `serve` runs the upstream FLiTo FastAPI demo through server/nuomi_serve.py,
+# bound to 127.0.0.1 and using the pixi environment prepared by scripts/setup.sh.
+# Model weights live outside the code checkout, in a configurable models
+# directory (NUOMI_MODELS_DIR / --models-dir).
+
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+VERSION="$(tr -d '[:space:]' < "$ROOT/VERSION")"
+ML_FLITO="${ML_FLITO_DIR:-$ROOT/vendor/ml-flito}"
+DEFAULT_MODELS_DIR="${HOME}/Library/Application Support/NUOMI/models"
+INVOKE_CWD="$PWD"
+
+usage() {
+  cat <<EOF
+NUOMI $VERSION — FLiTo image-to-3D engine
+
+Usage:
+  nuomi serve [options] [upstream demo args...]
+      Start the image-to-3D HTTP server on 127.0.0.1.
+
+Model options:
+  --models-dir DIR         Models root (default: ~/Library/Application Support/NUOMI/models;
+                           env NUOMI_MODELS_DIR). Each model is a flat directory
+                           <DIR>/<id>/ with model.json + .ckpt files.
+  --model NAME|PATH        Model directory name, model id, or local bundle/file path
+                           (default: flito_1step; env NUOMI_MODEL). If omitted and the
+                           models dir has exactly one bundle, that bundle is used.
+  --voxel-decoder PATH|none  Override the fine-tuned voxel decoder checkpoint
+                           (default: from model.json or next to the checkpoint).
+
+Other options:
+  --port PORT              HTTP port (forwarded to the upstream demo; default 7860).
+  --host 127.0.0.1         Loopback only (the only accepted values are 127.0.0.1/localhost).
+  --checkpoint VALUE       Alias of --model for backwards compatibility.
+  --warmup MODE            background (default): bind /health immediately, then run
+                           the generation + SDF/PBR warmups in the background;
+                           first heavy request waits for them if they are still running.
+                           sync: run all warmups before /health is ready (old behavior).
+                           off: skip all warmups; first request pays the cold cost.
+                           Env NUOMI_WARMUP=mode (NUOMI_SDF_WARMUP is an alias).
+  --sdf-mesh-warmup        Alias for --warmup sync.
+  --no_sdf_mesh_warmup     Alias for --warmup off.
+  Any other arguments are forwarded to the upstream FLiTo demo, e.g.
+  --sdf_mesh off, --enable_pbr_mesh, --rembg_device cpu,
+  --dino_backend torch, --gs_decoder_backend torch, --img_resolution 518.
+
+  nuomi version | --version
+      Print the engine version.
+
+HTTP API (upstream FLiTo demo):
+  GET  /health
+  GET  /models
+  POST /preprocess
+  POST /generate-stream
+  POST /decode-sdf-mesh-stream
+  POST /decode-pbr-mesh-stream
+  GET  /assets/{filename}
+EOF
+}
+
+die() { printf 'nuomi: %s\n' "$*" >&2; exit 1; }
+
+command="${1:-}"
+if [[ -n "$command" ]]; then shift; fi
+case "$command" in
+  version|--version|-V)
+    printf '%s\n' "$VERSION"
+    exit 0
+    ;;
+  serve)
+    [[ -d "$ML_FLITO" ]] || die "runtime missing at $ML_FLITO; run scripts/setup.sh first"
+    [[ -f "$ML_FLITO/demos/flito/fastapi_flito_demo.py" ]] || die \
+      "$ML_FLITO is incomplete; run scripts/setup.sh"
+    if [[ -n "${PIXI_BIN:-}" ]]; then
+      :
+    elif command -v pixi >/dev/null 2>&1; then
+      PIXI_BIN="$(command -v pixi)"
+    elif [[ -x "$HOME/.pixi/bin/pixi" ]]; then
+      PIXI_BIN="$HOME/.pixi/bin/pixi"
+    else
+      die "pixi is not installed; run scripts/setup.sh"
+    fi
+
+    models_dir="${NUOMI_MODELS_DIR:-$DEFAULT_MODELS_DIR}"
+    models_dir_explicit=0
+    [[ -n "${NUOMI_MODELS_DIR:-}" ]] && models_dir_explicit=1
+    model="${NUOMI_MODEL:-${NUOMI_CHECKPOINT:-flito_1step}}"
+    model_explicit=0
+    [[ -n "${NUOMI_MODEL:-}" || -n "${NUOMI_CHECKPOINT:-}" ]] && model_explicit=1
+    voxel_decoder="${NUOMI_VOXEL_DECODER:-}"
+    warmup_mode="${NUOMI_WARMUP:-${NUOMI_SDF_WARMUP:-background}}"
+    case "$warmup_mode" in
+      background|sync|off) ;;
+      *) die "NUOMI_WARMUP must be background, sync, or off (got '$warmup_mode')" ;;
+    esac
+
+    args=()
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --models-dir)
+          [[ $# -ge 2 && -n "$2" ]] || die "--models-dir needs a value"
+          models_dir="$2"; models_dir_explicit=1; shift 2 ;;
+        --models-dir=*)
+          models_dir="${1#*=}"
+          [[ -n "$models_dir" ]] || die "--models-dir needs a value"
+          models_dir_explicit=1; shift ;;
+        --model|--checkpoint)
+          [[ $# -ge 2 && -n "$2" ]] || die "$1 needs a value"
+          model="$2"; model_explicit=1; shift 2 ;;
+        --model=*|--checkpoint=*)
+          model="${1#*=}"
+          [[ -n "$model" ]] || die "--model needs a value"
+          model_explicit=1; shift ;;
+        --voxel-decoder)
+          [[ $# -ge 2 && -n "$2" ]] || die "--voxel-decoder needs a value"
+          voxel_decoder="$2"; shift 2 ;;
+        --voxel-decoder=*)
+          voxel_decoder="${1#*=}"
+          [[ -n "$voxel_decoder" ]] || die "--voxel-decoder needs a value"
+          shift ;;
+        --warmup)
+          [[ $# -ge 2 && -n "$2" ]] || die "--warmup needs a value"
+          warmup_mode="$2"; shift 2 ;;
+        --warmup=*)
+          warmup_mode="${1#*=}"
+          [[ -n "$warmup_mode" ]] || die "--warmup needs a value"
+          shift ;;
+        --sdf-mesh-warmup)
+          warmup_mode=sync; shift ;;
+        --no_sdf_mesh_warmup)
+          warmup_mode=off; shift ;;
+        --host)
+          [[ $# -ge 2 ]] || die "--host needs a value"
+          [[ "$2" == "127.0.0.1" || "$2" == "localhost" ]] || \
+            die "NUOMI listens on loopback only (got host '$2')"
+          shift 2 ;;
+        --host=*)
+          [[ "${1#--host=}" == "127.0.0.1" || "${1#--host=}" == "localhost" ]] || \
+            die "NUOMI listens on loopback only (got host '${1#--host=}')"
+          shift ;;
+        -h|--help)
+          usage; exit 0 ;;
+        *)
+          args+=("$1"); shift ;;
+      esac
+    done
+
+    case "$warmup_mode" in
+      background|sync|off) ;;
+      *) die "--warmup / NUOMI_WARMUP must be background, sync, or off (got '$warmup_mode')" ;;
+    esac
+    # The wrapper defers generation + SDF/PBR warmups unless sync is requested.
+    # A runtime cloned before the --no_generation_warmup patch falls back to sync
+    # so an old vendor/ml-flito still serves.
+    if grep -q -- "--no_generation_warmup" "$ML_FLITO/demos/flito/fastapi_flito_demo.py"; then
+      if [[ "$warmup_mode" != "sync" ]]; then
+        args+=("--no_generation_warmup" "--no_sdf_mesh_warmup" "--no_pbr_mesh_warmup")
+      fi
+    else
+      if [[ "$warmup_mode" == "background" ]]; then
+        warmup_mode=sync
+      elif [[ "$warmup_mode" == "off" ]]; then
+        args+=("--no_sdf_mesh_warmup" "--no_pbr_mesh_warmup")
+      fi
+    fi
+
+    # Default background removal to ONNX CPU: upstream's "auto" probes and may
+    # download BRIA's gated PyTorch model from Hugging Face on startup. Model
+    # weights come from the MIMI model marketplace / local bundle instead.
+    has_rembg_device=0
+    for arg in "${args[@]}"; do
+      if [[ "$arg" == "--rembg_device" || "$arg" == --rembg_device=* ]]; then
+        has_rembg_device=1
+        break
+      fi
+    done
+    if [[ $has_rembg_device -eq 0 ]]; then
+      args+=("--rembg_device" "cpu")
+    fi
+
+    cd "$ML_FLITO"
+    export NUOMI_FLITO_DEMO="$ML_FLITO/demos/flito/fastapi_flito_demo.py"
+    export NUOMI_RUNTIME_ROOT="$ML_FLITO"
+    export NUOMI_INVOKE_CWD="$INVOKE_CWD"
+    export NUOMI_MODELS_DIR="$models_dir"
+    export NUOMI_MODELS_DIR_EXPLICIT="$models_dir_explicit"
+    export NUOMI_MODEL="$model"
+    export NUOMI_MODEL_EXPLICIT="$model_explicit"
+    export NUOMI_VOXEL_DECODER="$voxel_decoder"
+    export NUOMI_WARMUP_MODE="$warmup_mode"
+    if [[ ${#args[@]} -gt 0 ]]; then
+      exec "$PIXI_BIN" run --as-is -e "${PIXI_ENV:-infer}" python \
+        "$ROOT/server/nuomi_serve.py" "${args[@]}"
+    fi
+    exec "$PIXI_BIN" run --as-is -e "${PIXI_ENV:-infer}" python \
+      "$ROOT/server/nuomi_serve.py"
+    ;;
+  help|-h|--help)
+    usage
+    exit 0
+    ;;
+  "")
+    usage
+    exit 2
+    ;;
+  *)
+    printf 'nuomi: unknown command: %s\n' "$command" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

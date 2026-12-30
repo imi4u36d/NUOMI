@@ -1,172 +1,162 @@
-# NUOMI — Native Apple M5 Max Metal 4 LLM Inference Engine
+# NUOMI — 独立的 FLiTo 图像到 3D 引擎
 
-Zero-dependency, pure **C++20 / Objective-C++ + custom Metal 4 (MSL + Apple M5 `MetalPerformancePrimitives` `tensor_ops::matmul2d`)** inference engine built from scratch for Apple Silicon Unified Memory Architecture (UMA).
+NUOMI 是一个自包含的图像到 3D 生成引擎：输入一张图片，输出可在 Blender 等建模
+软件直接打开的 `.glb` 网格（以及 3D 高斯 `.ply`/`.spz`）。引擎基于 Apple 的
+[FLiTo](https://github.com/apple-aiml-research/ml-flito)（FastAPI demo + MLX/Metal），
+把它封装成独立、可命令行启动、只监听 `127.0.0.1` 的 HTTP 服务。
 
-First-class target: **[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)** (all 4 RCO non-uniform mixed-precision builds: `IQ2_S`, `Q2_K_XL`, `IQ3_XXS`, `IQ3_S`, plus split `ngram` BF16/Q8_0 table, built-in `blk.40` MTP speculative decoding, and `mmproj-Qwen4-35B-A3B-BF16.gguf` multimodal vision projector).
+- `bin/nuomi`：引擎 CLI。`nuomi serve` 启动图像到 3D HTTP 服务，`nuomi version` 输出版本。
+- `server/nuomi_serve.py`：上游 demo 的启动包装：固定监听 `127.0.0.1`，解析模型目录/模型
+  参数，并回收启动和请求后的 MPS/MLX 缓存。
+- `scripts/setup.sh`：克隆 `apple/ml-flito` 到 `vendor/ml-flito` 并安装 macOS
+  `infer` pixi 环境（约 1 分钟，不含模型权重）。
+- `scripts/warmup.sh`：可选，验证并预热**已安装**的模型包（不下载模型）。
+- `VERSION`：引擎版本（`0.0.1`）。
 
----
-
-## Key Features & Architecture
-
-- **Zero-Copy UMA `mmap` Loader (`src/gguf.cpp`, `src/metal_context.mm`)**: Memory-maps multi-part GGUF v3 shards (`-00001-of-00002.gguf`, `-00002-of-00002.gguf`, `--ple`) directly into shared `MTLBuffer` via `newBufferWithBytesNoCopy` with zero host-to-GPU copies.
-- **All 16 GSQ-RCO / GGUF Quantization Formats (`src/quant_cpu.cpp`, `shaders/nuomi_quant_gemv.metal`)**:
-  - `F32`, `F16`, `BF16`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`, `IQ3_XXS`, `IQ3_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ1_S`, `IQ1_M`.
-  - Specialized `M=1` fast-path (`gemv1_*`), multi-token GEMV (`gemv_*`), and parallel 8-expert Top-K MoE kernels (`moe_gemv_*`, `moe_down_*`).
-- **Apple M5 Neural Accelerator Prefill (`shaders/nuomi_mpp_gemm.metal`)**:
-  - Runtime-compiled Metal 4 (`MTLLanguageVersion4_0`) shaders using `<metal_tensor>` and `mpp::tensor_ops::matmul2d` with register-backed `cooperative_tensor` accumulation.
-- **Full `qwen4exp` Hybrid Architecture (`src/qwen4_model.cpp`, `shaders/nuomi_qwen4_ops.metal`)**:
-  - **Hyper-Connections (`hc=4`)**: Grouped RMSNorm, merged `hc_*_down_inject` & separate projections, pre-gated stream mean, and `2*sigmoid(inject)` residual combine.
-  - **Gated DeltaNet (GDN, 30 layers)**: Depthwise causal conv1d + SiLU + L2-norm + `softplus`/`ssm_a` decay + register-resident delta-rule recurrence (`hk = hv % H_k`, `scale = 1/sqrt(128)`) + `sigmoid`-gated RMSNorm.
-  - **Qwen Sparse Attention (QSA, 10 layers)**: Interleaved `[q|gate]`, partial IMRoPE (`rope_dim=64`, `sections=[11,11,10,0]`, `freq_base=1e7`), 4-token micro-block k-pool Lightning Indexer, Top-K sparse selection, and online-softmax GQA FlashAttention.
-  - **PLE / Engram Conditional Memory**: 16-head prime-modulo multiplicative-XOR n-gram hash (with EOS reset & image token ID), signed-sqrt gating, and dilated (`dilation=3, kernel=4`) causal depthwise conv1d.
-  - **256-Expert Top-8 MoE + Gated Shared Expert**: Full GPU-resident Top-K softmax routing with zero CPU sync.
-  - **MTP Speculative Decoding (`blk.40`)**: Drafts tokens via `blk.40` (`nextn.*`) and verifies in parallel on the trunk with exact recurrent GDN/PLE + KV rollback.
-  - **Multimodal Vision (`src/vision.mm`)**: Native Apple `ImageIO` / `CoreGraphics` decoding + 27-layer ViT + 2D M-RoPE + `qwen3vl_merger` (`mmproj-Qwen4-35B-A3B-BF16.gguf`).
-- **Multi-Request Serving (`--slots N`)**: `N > 1` enables batched decode on one model: up to N sequence slots share the per-step dense/output weight reads (T<=N forward), while QSA/GDN/PLE state updates run per slot. Measured 8 x 256-token requests at **249 tok/s aggregate** (vs 192 tok/s with 8 independent model slots, 114 tok/s single-request non-MTP) and a 2.5 GB process footprint. `--slots 1` keeps the single-sequence MTP path (~187 tok/s short-context).
-- **Zero-Dependency CLI & OpenAI HTTP/1.1 Server (`src/main.cpp`, `src/server.cpp`)**:
-  - GPT-2 byte-level BPE tokenizer, Qwen4 chat template (`reasoning_effort`: `off`/`low`/`high`/`xhigh`), `GET /health`, `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions` (streaming SSE + non-streaming).
-
----
-
-## Build & Verify
+## 安装
 
 ```bash
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build
+./scripts/setup.sh        # 克隆上游运行时 + 安装 pixi `infer` 环境（不含模型权重）
+# 模型由 MIMI 模型广场下载并安装到模型目录
+./scripts/warmup.sh       # 可选：验证并预热已安装的本地模型（缺模型直接报错）
 ```
 
-Run the verification suite and Apple M5 Max benchmark:
+**NUOMI 启动时不会自动下载模型。** 主权重、voxel decoder、去背景 ONNX 模型以及
+DINOv2/VGG16 辅助权重缺失时，引擎在监听端口前直接报错退出；模型统一由 MIMI 模型
+广场/下载系统安装到模型目录。
+
+模型权重不放在代码/运行时目录：默认位于
+`~/Library/Application Support/NUOMI/models/<模型 id>/`，可用
+`NUOMI_MODELS_DIR` 或 `--models-dir` 指向其他位置。
+
+每个模型是一个平铺目录（与 MIMI 的 flat model layout 一致）：
+
+```text
+~/Library/Application Support/NUOMI/models/
+└── flito_1step/
+    ├── model.json
+    ├── flito_1step.ckpt
+    ├── lito_new_ft_voxel.ckpt
+    ├── rembg/
+    │   └── bria-rmbg.onnx          # 去背景 ONNX 模型
+    └── torch/
+        └── hub/                    # torch.hub 缓存（DINOv2 代码/权重、VGG16 权重）
+```
+
+`model.json` 示例：
+
+```json
+{
+  "schemaVersion": 1,
+  "id": "flito_1step",
+  "name": "FLiTo 1-Step",
+  "checkpoint": "flito_1step.ckpt",
+  "voxel_decoder": "lito_new_ft_voxel.ckpt",
+  "torch_home": "torch",
+  "u2net_home": "rembg"
+}
+```
+
+`checkpoint` / `voxel_decoder` 为相对模型目录的文件名（或 `none`）；`torch_home` /
+`u2net_home` 可选，分别指向模型目录内的 torch hub 缓存（作为 `TORCH_HOME`）和
+rembg 模型目录（作为 `U2NET_HOME`）。这样整个模型目录可随模型广场的模型包独立
+分发，启动时不访问网络。没有 `model.json` 或未配置这两个字段时，回退到用户缓存
+`~/.cache/torch` / `~/.u2net`，但同样要求文件已存在，不会自动下载。旧的
+`vendor/ml-flito/artifacts/checkpoints/v1.0/` 在未显式指定 `--models-dir` 时仍作为
+兼容回退路径。
+
+去背景默认强制 `--rembg_device cpu`（上游 `auto` 在 Mac 上会探测并可能从 Hugging
+Face 下载 gated 的 BRIA PyTorch 模型）；只有显式传入 `--rembg_device auto|mps` 才
+会走上游的 Hugging Face 路径。`--enable_pbr_mesh` 仍是上游实验功能，默认关闭，
+其额外权重下载不在默认流程内。
+
+加载模型与服务 ready 在 M5 Max 上约需 20 秒（热磁盘缓存；首次冷启动更久）；生成
+warmup 默认在服务 ready 后的后台完成（约 15 秒），SDF 网格编译留到第一次网格解码
+（约 1 秒额外开销）。引擎起来后每次生成约 10–20 秒（预处理 + 1-step 采样 + 网格
+解码）。**引擎独占 MPS/GPU**，生成时不要同时跑重型模型。
+
+## 启动服务
 
 ```bash
-./build/test_gguf_quant   # Multi-part GGUF + all 16 quant types (dequant, GEMV, MPP matmul2d)
-./build/test_qwen4_ops    # HC, GDN, QSA (dense+sparse), PLE, MoE, MTP blk.40, Vision
-./build/test_qwen4_e2e    # End-to-end greedy GPU==CPU, MTP rollback==CPU, PNG vision, OpenAI HTTP/SSE
-./build/bench_m5          # Apple M5 Max bandwidth, MPP TFLOPS, and full 40-layer Qwen4-35B-A3B bench
+bin/nuomi serve --port 8500
+# 指定独立模型目录 / 模型：
+bin/nuomi serve --port 8500 \
+  --models-dir "$HOME/Library/Application Support/NUOMI/models" \
+  --model flito_1step
+# 也可用模型目录或 .ckpt 路径，并转发上游 demo 参数：
+bin/nuomi serve --port 8500 --model ./my_model/ --sdf_mesh off
+bin/nuomi serve --port 8500 --model /path/flito_1step.ckpt --voxel-decoder none
+bin/nuomi --version
 ```
 
----
+关键启动参数（环境变量也可设置）：
 
-## Running `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`
+| 参数 | 环境变量 | 说明 |
+| --- | --- | --- |
+| `--models-dir DIR` | `NUOMI_MODELS_DIR` | 模型根目录，默认 `~/Library/Application Support/NUOMI/models` |
+| `--model NAME\|PATH` | `NUOMI_MODEL` | 模型目录名、模型 id、模型目录或 `.ckpt` 路径；默认 `flito_1step`，若目录内只有一个模型则自动选择 |
+| `--checkpoint VALUE` | `NUOMI_CHECKPOINT` | `--model` 的兼容别名 |
+| `--voxel-decoder PATH\|none` | `NUOMI_VOXEL_DECODER` | 覆盖 fine-tuned voxel decoder；默认取 `model.json` 或模型目录内文件 |
+| `--port PORT` | — | 转发给上游 demo（默认 7860） |
+| `--warmup MODE` | `NUOMI_WARMUP` | `background`（默认，ready 后后台做生成 warmup）、`sync`（启动时完成全部 warmup）、`off`（全部跳过）；`NUOMI_SDF_WARMUP` 为兼容别名 |
 
-Download one GSQ-RCO build (e.g. `IQ3_XXS`, 99.6% task recovery) and the shared n-gram table:
+其余上游 FLiTo demo 参数原样转发，例如 `--sdf_mesh off`、`--enable_pbr_mesh`、
+`--rembg_device cpu`、`--dino_backend torch`、`--gs_decoder_backend torch`、
+`--img_resolution 518`。未显式指定 `--rembg_device` 时 wrapper 自动补
+`--rembg_device cpu`。`--host` 只接受 `127.0.0.1` / `localhost`。
+
+`--sdf-mesh-warmup` 是 `--warmup sync` 的别名，`--no_sdf_mesh_warmup` 是
+`--warmup off` 的别名。默认 `background` 模式下 `/health`、`/models` 立即可用，
+重型请求在后台生成 warmup 结束前会等待（避免与 warmup 并发争用 GPU）。
+
+给 MIMI 模型广场/下载系统接入时，推荐的启动参数是：
+
+```text
+nuomi serve --port {port} --models-dir {models} --model {model}
+```
+
+`{models}` 为模型根目录（`<models>/<id>/model.json`），`{model}` 为选中的模型目录或
+模型名；MIMI 模型广场下载并解压一个新模型包后只需按此方式启动引擎，无须把权重放进
+NUOMI 代码仓库。引擎本身不提供模型下载入口。
+
+服务只监听 `127.0.0.1`。HTTP 接口沿用上游 FLiTo demo：
+
+| 接口 | 作用 |
+| --- | --- |
+| `GET /health` | 健康检查（模型加载完成后返回 `{"status":"healthy",...}`） |
+| `GET /models` | 已加载的模型槽位与默认采样参数（model_id、steps、cfg、inference mode、ODE solver） |
+| `POST /preprocess` | 上传图片（multipart `image`），去背景/裁剪后返回 `preprocess_id` |
+| `POST /generate-stream` | 由缓存图片生成 3D 高斯与结果，SSE 流到 `complete`（含 `result_id`） |
+| `POST /decode-sdf-mesh-stream` | 把 `result_id` 的 token 解码为 SDF 网格，SSE 流到 `complete`（含 `glb_url`） |
+| `POST /decode-pbr-mesh-stream` | 可选 PBR 网格（需 `--enable_pbr_mesh`） |
+| `GET /assets/{filename}` | 下载生成的 `.ply`/`.spz`/`.glb` 等文件 |
+
+一次图生 3D 的调用顺序：`/preprocess` → `/generate-stream` → 取
+`complete.result_id` → `/decode-sdf-mesh-stream` → 取 `complete.glb_url` → 下载
+`.glb`。上游 demo 的 Web 测试台仍可单独使用：
 
 ```bash
-hf download ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF \
-  --include "*IQ3_XXS*.gguf" "ngram/*BF16*" --local-dir ./models
-
-ln -s ngram/Qwen4-35B-A3B-ngram-BF16.gguf ./models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf
+cd vendor/ml-flito
+pixi run -e infer python demos/flito/fastapi_flito_demo.py --port 7860
 ```
 
-Inspect, run CLI inference (with MTP speculative decoding), or launch the OpenAI server:
+## 内存
 
-```bash
-./build/nuomi inspect ./models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf
+`server/nuomi_serve.py` 对上游做了两处内存收口：
 
-./build/nuomi run \
-  -m ./models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
-  -p "Explain Riemannian Constrained Optimization for mixed-precision quantization." \
-  --mtp --draft-n 3 --reasoning-effort high
+- 大型无 mask 的 MPS `scaled_dot_product_attention` 沿 query 维分块（默认 1024 行，
+  可用 `NUOMI_SDPA_CHUNK_Q` 调整），避免 PyTorch MPS 把 18k×8192 的 attention
+  矩阵长期留在 Metal driver 里；
+- 关闭 ONNX Runtime 的 CPU memory arena（BRIA RMBG 去背景模型在 518 px 上会把
+  arena 撑到约 11–13 GB；关闭后同一路径峰值约 2.8 GB，输出一致）；
+- warmup 结束和每个重型请求响应完成后，同步并清空 PyTorch MPS / MLX 缓存。
 
-./build/nuomi serve \
-  -m ./models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
-  --port 8080 --slots 8
-```
+当前实测 footprint：ready 时约 11 GB，后台生成 warmup 完成后约 18 GB，跑完一次
+preprocess → generate → SDF mesh 后约 18–19 GB。不使用时停止引擎即可释放全部常驻
+权重。
 
-You can also generate a self-contained synthetic multi-part `qwen4exp` + `ngram` + `mmproj` suite for testing without downloading 15GB+ checkpoints:
+## 许可
 
-```bash
-./build/nuomi gen-synth -o ./synth_qwen4
-```
-
----
-
-## Web 解码测试台
-
-`原型/NUOMI解码测试台.html` 是一个零依赖的单文件页面，直接打开即可对本地服务做流式压测，实时显示：
-
-- **首字时间（TTFT）**：浏览器端逐 SSE 事件实测，含 HTTP 往返；
-- **预填充速度**：服务端引擎统计（`prefill_ms`）；
-- **解码速度**：服务端引擎统计（`decode_ms`），同时给出客户端逐 token 间隔、p50/p95；
-- 逐轮历史表格、解码速度趋势、CSV 导出、请求取消与 JSON/SSE 两种模式。
-
-用法：先启动服务，再用浏览器打开页面，点击「连接」后发送请求。
-
-```bash
-./build/nuomi serve -m ./models/<model>-00001-of-00002.gguf --port 8080 --draft-n 3
-open 原型/NUOMI解码测试台.html
-```
-
-页面通过服务端的 CORS 头直接访问 `http://127.0.0.1:8080`；SSE 流末尾会额外发送一个
-`event: metrics` 块（`usage` + `timings`），页面据此展示服务端口径的预填充/解码速度。
-
----
-
-## Apple M5 Max Measured Benchmark (`./build/bench_m5`)
-
-Measured on **Apple M5 Max (128 GB UMA, macOS 27.2, Metal 4)**:
-
-- **Raw UMA copy (incompressible random payload, 256 MB)**: `~540 GB/s` (read+write)
-- **Metal 4 MPP `matmul2d` (FP16 → F32)**: **`~44–48 TFLOPS`** (`M=512..1024, N=4096, K=2048`)
-- **Exact-Dimension 40-Layer `Qwen4-35B-A3B` (`IQ3_XXS`, 256 experts Top-8, 30 GDN + 10 QSA, 248k vocab)**:
-  - **Decode (`T=1, ctx=128`)**: `6.2–6.5 ms/tok` GPU time (**`153–161 tok/s`** L2-warm), **wall-clock `6.9–7.2 ms/tok` (`139–145 tok/s`)**
-  - **Cold distinct weights (1.66 GB, T=1)**: `~6.2–6.8 ms/tok`
-  - **Verify (`T=3, ctx=128`, MTP draft_n=3)**: `8.9–9.2 ms/step` → **`~285–292 tok/s`** at 2.6 accepted tok/step
-  - **Prefill (`T=128`, MPP)**: `~125–129 ms` TTFT (**`~1000 tok/s`**)
-  - **Active-DRAM-BW analytical ceiling**: `2.39 GB/tok @ ~480 GB/s ≈ 200 tok/s`
-
-### Prefill optimization notes
-
-- Prefill MoE now uses **expert-major token grouping** (`moe_build_expert_groups` +
-  `moe_gate_up_swiglu_grouped_x` / `moe_down_slots_grouped_x` / `moe_slots_reduce_weighted`).
-  At `T=128` every expert is selected ~4 times, so each expert weight block is read and
-  unpacked once instead of once per `(token, slot)`: measured **4.43 ms → 1.86 ms per layer**
-  on random (incompressible) weights, a ~2.4× cut of the dominant prefill cost.
-  `NUOMI_NO_GROUPED_PREFILL=1` falls back to the token-major path for A/B testing.
-- The MPP dequant-to-F16 scratch cap was raised from 256 MB to 2 GB: the 248k-vocab
-  `Q6_K` output projection (407 MB) previously fell back to sixteen chunked GEMVs at
-  `T=128` (**50.3 ms**), versus **6.9 ms** for one dequant + `matmul2d` pass.
-  `NUOMI_NO_MPP=1` forces prefill through the quantized-GEMV path for A/B; the F16
-  dequant pass changes logits slightly versus GEMV, which can flip Top-K expert routing
-  on random synthetic weights.
-- A freshly started process pays ~1 s of cold mmap page-in for the ~2.4 GB of active
-  weights (the same prompt then prefills in ~75 ms warm). For `serve`,
-  `NUOMI_PREFETCH=1` starts a background `MADV_WILLNEED` readahead (the huge PLE n-gram
-  shard is skipped; it is already `MADV_RANDOM`).
-
-
-### Decode optimization notes
-
-- MTP `draft_n=3` is the default (CLI and server). On the real `IQ3_S` model at
-  `temp=0`, the measured sweep was `d0 127`, `d1 118` (MTP with one draft is slower than
-  no MTP), `d2 196`, `d3 207–217`, `d4 149–161`, `d5 131–140` tok/s.
-- The GEMV dispatcher uses `2r` for `N` in `[4K, 64K)` (measured faster than `4r` on the
-  GDN/QSA shapes), `4r` for the 248k-row output projection, and `sk4` for `N < 4K`.
-- HC `down_inject` uses 512-thread threadgroups (16 simdgroups split K) for the skinny-N /
-  long-K case. Resources stay hazard-tracked: `MTLResourceHazardTrackingModeUntracked` is
-  faster on dense decode but faults under the MPP prefill tensor path, so it is not enabled.
-- `forward_gpu_core` commits every 8 layers with an `MTLEvent`-ordered command-buffer chain
-  so CPU encoding overlaps GPU execution; `NUOMI_SERIAL=1` switches to a serial encoder,
-  `NUOMI_CHUNK=<layers>` controls the bench chunk size.
-- Both MoE and dense GEMV kernels are weight-processing bound at `T=1`; batching tokens
-  (`T=2..4`) reuses deduplicated expert weights via the grouped MoE kernels.
-- Batched decode (`T>=5`) processes dense projections in 8-token chunks on vectorized GEMV
-  kernels: `N>=4096` uses `gemv_m8_2r` (two rows per simdgroup, eight token accumulators,
-  each weight row decoded once); smaller N uses two `M<=4` passes (`gemv_m_*`, weights are
-  SLC-resident there, so more rows in flight per threadgroup wins). The old generic `gemv_`
-  path uses scalar per-lane decoders and measured up to 2x slower per weight byte.
-  `bench_batch_decode` (random-token greedy decode, `--ctx 512`, steady clocks) measured
-  ~21.7 ms/step at 8 slots (~369 tok/s, down from ~26.7 ms / 299 tok/s), ~385 tok/s at 12
-  slots, and ~421 tok/s at 16 slots (~38.0 ms/step). Long benchmark sessions can throttle
-  the GPU, so compare paired runs. `NUOMI_NO_GEMV_M8=1` / `NUOMI_NO_GEMV_M4_SPLIT=1`
-  restore the older paths; HC and shared-expert fused kernels are bypassed at `T>4`
-  (`NUOMI_NO_HC_FUSED=1` / `NUOMI_NO_SH_FUSED=1` force the fallback).
-- Batched decode also collapses the per-slot state updates (GDN conv + recurrent, QSA
-  prepare/indexer/flash, PLE conv) into one dispatch each via `*_slots` kernels that take
-  a token→slot map and per-slot state strides (~700 fewer tiny launches per step).
-  `NUOMI_BATCH_LEGACY=1` restores the per-slot launches.
-- `./build/bench_batch_decode <model.gguf> --slots 8 --ctx 512 --prompt 128 --steps 32`
-  measures steady-state aggregate decode throughput; `NUOMI_PROFILE_BATCH=1` prints the
-  per-component GPU breakdown (HC / GDN / QSA / router+shared / MoE / output).
-- `NUOMI_SYNTH_FULL=1 ./build/nuomi gen-synth -o DIR` emits a full-size (40 layer / 256 expert /
-  248k vocab) synthetic checkpoint for end-to-end perf testing without the real weights.
-
+上游 [apple/ml-flito](https://github.com/apple-aiml-research/ml-flito) 的代码、权重与
+数据保留各自许可（见其 `LICENSE` / `LICENSE_MODEL` / `LICENSE_DATA`）；本仓库的封装
+只负责本机启动与监听地址收敛。

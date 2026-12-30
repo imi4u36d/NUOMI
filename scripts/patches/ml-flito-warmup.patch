@@ -1,0 +1,76 @@
+diff --git a/demos/flito/fastapi_flito_demo.py b/demos/flito/fastapi_flito_demo.py
+index cd9cf42..9ffe389 100644
+--- a/demos/flito/fastapi_flito_demo.py
++++ b/demos/flito/fastapi_flito_demo.py
+@@ -2869,6 +2869,11 @@ if __name__ == "__main__":
+         action="store_true",
+         help="Skip the startup SDF mesh decode (the first decode on a device compiles its kernels).",
+     )
++    parser.add_argument(
++        "--no_generation_warmup",
++        action="store_true",
++        help="Skip the startup dummy generation warmup (NUOMI runs it in the background after ready).",
++    )
+     parser.add_argument(
+         "--enable_pbr_mesh",
+         action="store_true",
+@@ -3004,32 +3009,33 @@ if __name__ == "__main__":
+     # Mirror the UI defaults so we compile the same inference path the user will hit first
+     # (e.g. "af" checkpoints land on Mean Flow / 5 steps, not Flow Matching / 20; a
+     # LiToDiTMultiTrainer checkpoint's --multi_sampler recipe wins over model.mode).
+-    print("\n[Warmup] Running generation with dummy image to compile the model(s)...")
+-    resolutions = sorted({slot.cond_px for slot in model_slots.values()})
+-    dummy_img = Image.fromarray(np.random.randint(0, 255, (resolutions[-1], resolutions[-1], 3), dtype=np.uint8))
+-    warmup_by_px = {
+-        px: d["rgba"]  # (r, r, 4rgba) [0, 1]
+-        for px, d in preprocess_image_at(dummy_img, img_resolutions=resolutions, crop=False, remove_bg=False).items()
+-    }
+-    # also exercise the rembg + foreground-estimation path so numba JIT runs before the first request
+-    preprocess_image(dummy_img, crop=False, remove_bg=True, img_resolution=resolutions[0], decontaminate=True)
+-    for slot in model_slots.values():
+-        for update in generate_3d_with_progress(
+-            slot=slot,
+-            sampling_steps=slot.default_sampling_steps,
+-            cfg_scale=slot.default_cfg_scale,
+-            cond_rgba=warmup_by_px[slot.cond_px],
+-            compress_spz=False,
+-            inference_mode=slot.default_inference_mode,
+-            ode_sampling_method=slot.default_ode_sampling_method,
+-        ):
+-            if update["type"] == "progress":
+-                print(f"  [Warmup:{slot.model_id}] {update.get('message', update['step'])} {update['progress']}%")
+-            elif update["type"] == "complete":
+-                print(f"  [Warmup:{slot.model_id}] Done in {update['total_time']:.1f}s")
+-            elif update["type"] == "error":
+-                print(f"  [Warmup:{slot.model_id}] Error: {update['message']}")
+-    print("[Warmup] Model compilation complete!\n")
++    if not args.no_generation_warmup:
++        print("\n[Warmup] Running generation with dummy image to compile the model(s)...")
++        resolutions = sorted({slot.cond_px for slot in model_slots.values()})
++        dummy_img = Image.fromarray(np.random.randint(0, 255, (resolutions[-1], resolutions[-1], 3), dtype=np.uint8))
++        warmup_by_px = {
++            px: d["rgba"]  # (r, r, 4rgba) [0, 1]
++            for px, d in preprocess_image_at(dummy_img, img_resolutions=resolutions, crop=False, remove_bg=False).items()
++        }
++        # also exercise the rembg + foreground-estimation path so numba JIT runs before the first request
++        preprocess_image(dummy_img, crop=False, remove_bg=True, img_resolution=resolutions[0], decontaminate=True)
++        for slot in model_slots.values():
++            for update in generate_3d_with_progress(
++                slot=slot,
++                sampling_steps=slot.default_sampling_steps,
++                cfg_scale=slot.default_cfg_scale,
++                cond_rgba=warmup_by_px[slot.cond_px],
++                compress_spz=False,
++                inference_mode=slot.default_inference_mode,
++                ode_sampling_method=slot.default_ode_sampling_method,
++            ):
++                if update["type"] == "progress":
++                    print(f"  [Warmup:{slot.model_id}] {update.get('message', update['step'])} {update['progress']}%")
++                elif update["type"] == "complete":
++                    print(f"  [Warmup:{slot.model_id}] Done in {update['total_time']:.1f}s")
++                elif update["type"] == "error":
++                    print(f"  [Warmup:{slot.model_id}] Error: {update['message']}")
++        print("[Warmup] Model compilation complete!\n")
+ 
+     # One SDF mesh decode per mesh decoder, of a warm-up generation's tokens (the first decode compiles its kernels)
+     latest = {r["model_id"]: rid for rid, r in mesh_tokens["results"].items()}
